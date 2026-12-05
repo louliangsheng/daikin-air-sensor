@@ -1,0 +1,637 @@
+#include "miot_t3pro.h"
+
+extern "C" void miot_port_esp32_crypto_init(void);
+
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+
+#include "esphome/core/log.h"
+#include "esphome/components/esp32_ble/ble.h"
+#include "esphome/components/esp32_ble_server/ble_server.h"
+
+#include "esp_bt.h"
+#include "esp_gatt_common_api.h"
+#include "esp_mac.h"
+#include "esp_random.h"
+#include "esp_system.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+
+namespace esphome {
+namespace miot_t3pro {
+
+static const char *const TAG = "miot_t3pro";
+static constexpr uint16_t MIOT_PID = 0x9AB9;
+static const char *const MIOT_NAME = "MJWSD07MMC";
+static const char *const NVS_NS = "t3pro";
+static const char *const NVS_FCNT_LIMIT = "fcnt_limit";
+static constexpr uint32_t FCNT_BLOCK_SIZE = 256;
+static constexpr uint32_t IDLE_CLOSE_MS = 15000;
+static constexpr uint32_t AUTH_IDLE_CLOSE_MS = 60000;
+static constexpr uint32_t ADV_BATT_MS = 21600000;       // 6 h
+
+// ---------------------------------------------------------------------------
+void MiotT3Pro::setup() {
+  uint8_t mac[6] = {0};
+  esp_read_mac(mac, ESP_MAC_BT);
+  for (int i = 0; i < 6; i++)
+    this->mac_air_[i] = mac[5 - i];
+  ESP_LOGI(TAG, "MAC %02X:%02X:%02X:%02X:%02X:%02X（空中序）",
+           this->mac_air_[0], this->mac_air_[1], this->mac_air_[2],
+           this->mac_air_[3], this->mac_air_[4], this->mac_air_[5]);
+
+  this->v_batt_ = 100;  // 无电池 ADC，固定 100%
+
+  this->port_.send_notify = &MiotT3Pro::notify_spec_;
+  this->port_.time_now = &MiotT3Pro::port_time_now_;
+  this->port_.random = &MiotT3Pro::port_random_;
+  this->port_.log = &MiotT3Pro::port_log_;
+  this->port_.user = this;
+
+  this->auth_port_.notify_0010 = &MiotT3Pro::notify_0010_;
+  this->auth_port_.notify_0019 = &MiotT3Pro::notify_0019_;
+  this->auth_port_.save = &MiotT3Pro::id_save_;
+  this->auth_port_.load = &MiotT3Pro::id_load_;
+  this->auth_port_.random = &MiotT3Pro::port_random_;
+  this->auth_port_.user = this;
+
+  miot_prop_t *tbl = nullptr;
+  size_t cnt = 0;
+  t3pro_init(&this->dev_, &this->port_, &tbl, &cnt);
+  ESP_LOGI(TAG, "spec 表 %u 项（7.1001 / 7.1002 / 8.1029 / 4.1003）", (unsigned) cnt);
+
+  miot_port_esp32_crypto_init();
+  miot_auth_init(&this->auth_, &this->auth_port_);
+  this->auth_.id.pid = MIOT_PID;
+  memcpy(this->auth_.id.mac, this->mac_air_, 6);
+  uint32_t t0 = millis();
+  miot_auth_prepare(&this->auth_);
+  ESP_LOGI(TAG, "ECDH 预生成 %lums", (unsigned long) (millis() - t0));
+
+  if (esp32_ble::global_ble != nullptr) {
+    auto fe95 = esp32_ble::ESPBTUUID::from_uint16(0xFE95);
+    esp32_ble::global_ble->advertising_add_service_uuid(fe95);
+    esp32_ble::global_ble->advertising_set_priority_uuid(fe95);
+  }
+  this->adv_idx_ = this->auth_.bound ? 3 : 0;
+  this->build_frame_(this->adv_idx_);
+  this->apply_adv_();
+  this->last_adv_ms_ = millis();
+  this->last_props_ms_ = millis();
+  this->batt_push_ms_ = millis();
+  for (int i = 0; i < 4; i++)
+    this->adv_last_ms_[i] = millis();
+  this->was_bound_ = this->auth_.bound != 0;
+
+  ESP_LOGI(TAG, "===== 3 Pro 身份 %s / 0x%04X，spec 上报 %lums，广播轮发间隔 %lums =====",
+           MIOT_NAME, MIOT_PID, (unsigned long) this->report_interval_ms_,
+           (unsigned long) this->adv_min_gap_ms_);
+}
+
+void MiotT3Pro::set_identity_mac() {
+  ESP_LOGI(TAG, "使用芯片出厂 BLE MAC，不做地址改写");
+}
+
+void MiotT3Pro::set_characteristics(esp32_ble_server::BLECharacteristic *c10,
+                                    esp32_ble_server::BLECharacteristic *c19,
+                                    esp32_ble_server::BLECharacteristic *c1a,
+                                    esp32_ble_server::BLECharacteristic *c1b) {
+  this->c10_ = c10;
+  this->c19_ = c19;
+  this->c1a_ = c1a;
+  this->c1b_ = c1b;
+  ESP_LOGI(TAG, "GATT 特征 %p %p %p %p", (void *) c10, (void *) c19, (void *) c1a,
+           (void *) c1b);
+}
+
+// ---------------------------------------------------------------------------
+// 广播
+// ---------------------------------------------------------------------------
+int MiotT3Pro::build_frame_(uint8_t slot) {
+  miot_beacon_cfg_t cfg{};
+  cfg.pid = MIOT_PID;
+  memcpy(cfg.mac_air, this->mac_air_, 6);
+
+  if (this->auth_.bound == 0) {
+    int fl = miot_beacon_frame_hello(&cfg, this->hello_fcnt_++, 2, this->frame_, sizeof(this->frame_));
+    if (fl < 0) {
+      ESP_LOGE(TAG, "hello 帧失败 rc=%d", fl);
+      this->frame_len_ = 0;
+      return fl;
+    }
+    this->frame_[1] = 0x2A;  // 未绑定：可被连接
+    this->frame_len_ = (uint8_t) fl;
+    ESP_LOGD(TAG, "未绑定心跳 %uB", this->frame_len_);
+    return fl;
+  }
+
+  memcpy(cfg.beacon_key, this->auth_.id.bind_key, 16);
+
+  uint8_t objs[16];
+  size_t n = 0;
+  switch (slot) {
+    case 0:
+      n = miot_beacon_obj_f32(objs, MB_OBJ_TEMP_F32_5C, this->v_temp_);
+      break;
+    case 1:
+      n = miot_beacon_obj_u8(objs, MB_OBJ_HUM_U8_5C, this->v_hum_);
+      break;
+    case 2:
+      n = miot_beacon_obj_u16(objs, MB_OBJ_CO2_U16, this->v_co2_);
+      break;
+    default:
+      n = miot_beacon_obj_u8(objs, MB_OBJ_BATT_U8_50, this->v_batt_);
+      break;
+  }
+
+  if (this->next_fcnt_ == this->fcnt_reserved_until_ && !this->reserve_fcnt_()) {
+    this->frame_len_ = 0;
+    return -1;
+  }
+  const uint32_t counter = this->next_fcnt_++;
+  int fl = miot_beacon_frame_v5_nomac(&cfg, counter, objs, n, this->frame_,
+                                      sizeof(this->frame_));
+  if (fl < 0) {
+    ESP_LOGE(TAG, "加密帧失败 rc=%d", fl);
+    this->frame_len_ = 0;
+    return fl;
+  }
+  this->frame_len_ = (uint8_t) fl;
+  ESP_LOGD(TAG, "广播帧 槽=%u 帧长=%uB fcnt=%lu", slot, this->frame_len_,
+           (unsigned long) counter);
+  return fl;
+}
+
+bool MiotT3Pro::adv_slot_valid_(int i) const {
+  switch (i) {
+    case 0: return !std::isnan(this->v_temp_);
+    case 1: return this->has_humidity_;
+    case 2: return this->has_co2_;
+    default: return true;
+  }
+}
+
+int MiotT3Pro::pick_adv_slot_(uint32_t now) {
+  int slot = -1;
+  uint32_t oldest = 0;
+  for (int i = 0; i < 4; i++) {
+    if (!this->adv_slot_valid_(i))
+      continue;
+    const uint32_t age = now - this->adv_last_ms_[i];
+    if (i == 3 && age < ADV_BATT_MS)
+      continue;
+    if (slot < 0 || age > oldest) {
+      slot = i;
+      oldest = age;
+    }
+  }
+  return slot;
+}
+
+void MiotT3Pro::apply_adv_() {
+  if (this->frame_len_ == 0 || esp32_ble::global_ble == nullptr)
+    return;
+
+  std::vector<uint8_t> sd;
+  sd.reserve(this->frame_len_ + 2);
+  sd.push_back(0x95);
+  sd.push_back(0xFE);
+  sd.insert(sd.end(), this->frame_, this->frame_ + this->frame_len_);
+  esp32_ble::global_ble->advertising_set_service_data_and_name(sd, false);
+
+  uint8_t mfr[14];
+  size_t m = 0;
+  mfr[m++] = 0x8F;
+  mfr[m++] = 0x03;
+  mfr[m++] = 0x30;
+  mfr[m++] = (uint8_t) (this->auth_.bound ? 0x00 : 0x20);
+  mfr[m++] = (uint8_t) (MIOT_PID & 0xFF);
+  mfr[m++] = (uint8_t) (MIOT_PID >> 8);
+  mfr[m++] = this->frame_[4];
+  for (int i = 0; i < 6; i++)
+    mfr[m++] = this->mac_air_[i];
+  mfr[m++] = 0x08;
+  esp32_ble::global_ble->advertising_set_manufacturer_data(
+      std::vector<uint8_t>(mfr, mfr + m));
+}
+
+// ---------------------------------------------------------------------------
+void MiotT3Pro::loop() {
+  uint32_t now = millis();
+  miot_auth_poll(&this->auth_, now);
+
+  const uint32_t idle_limit = this->auth_.logged_in ? IDLE_CLOSE_MS : AUTH_IDLE_CLOSE_MS;
+  if (this->connected_ && this->conn_id_ != 0xFFFF &&
+      now - this->last_inbound_ms_ >= idle_limit) {
+    ESP_LOGW(TAG, "连接 %u 空闲 %us，主动断开以恢复广播", this->conn_id_,
+             (unsigned) (idle_limit / 1000));
+    if (esp32_ble_server::global_ble_server != nullptr)
+      esp_ble_gatts_close(esp32_ble_server::global_ble_server->get_gatts_if(),
+                          this->conn_id_);
+    this->last_inbound_ms_ = now;
+  }
+
+  if (this->last_status_ms_ == 0 || now - this->last_status_ms_ >= 10000) {
+    this->last_status_ms_ = now;
+    ESP_LOGI(TAG,
+             "状态 bound=%d login=%d conn=%d next_fcnt=%lu fc=%02X%02X "
+             "mac=%02X:%02X:%02X:%02X:%02X:%02X",
+             this->auth_.bound, this->auth_.logged_in, this->connected_, (unsigned long) this->next_fcnt_,
+             this->frame_[0],
+             this->frame_[1], this->mac_air_[0], this->mac_air_[1], this->mac_air_[2],
+             this->mac_air_[3], this->mac_air_[4], this->mac_air_[5]);
+  }
+
+  if (this->auth_.bound != this->was_bound_) {
+    this->was_bound_ = this->auth_.bound != 0;
+    ESP_LOGI(TAG, "*** %s ***", this->was_bound_ ? "绑定成功，切加密广播" : "绑定状态被清除");
+    if (this->was_bound_)
+      this->adv_idx_ = this->adv_slot_valid_(0) ? 0 : 3;
+    this->build_frame_(this->adv_idx_);
+    this->apply_adv_();
+  }
+
+  if (this->auth_.logged_in != 0 && !this->was_logged_in_) {
+    this->was_logged_in_ = true;
+    miot_device_set_session_keys(&this->dev_, miot_auth_session_keys(&this->auth_));
+    this->login_ms_ = now;
+    this->login_push_count_ = 0;
+    ESP_LOGI(TAG, "*** 会话建立（spec 通道就绪）***");
+  } else if (this->auth_.logged_in == 0) {
+    this->was_logged_in_ = false;
+  }
+
+  if (this->auth_.logged_in != 0 && this->connected_) {
+    if (this->login_push_count_ < 3) {
+      uint32_t wait = this->login_push_count_ == 0 ? 0 : (this->login_push_count_ == 1 ? 300 : 700);
+      if (now - this->login_ms_ >= wait) {
+        this->push_all_props_(now);
+        this->login_push_count_++;
+      }
+    } else if (now - this->last_props_ms_ >= this->report_interval_ms_) {
+      this->last_props_ms_ = now;
+      this->push_all_props_(now);
+    }
+  }
+
+  if (!this->connected_ && this->auth_.bound == 0) {
+    // 未绑定：只更新供 App 发现的 hello 帧。
+    if (now - this->last_adv_ms_ >= 15000) {
+      this->last_adv_ms_ = now;
+      if (this->build_frame_(0) >= 0)
+        this->apply_adv_();
+    }
+  } else if (!this->connected_ && now - this->last_adv_ms_ >= this->adv_min_gap_ms_) {
+    const int slot = this->pick_adv_slot_(now);
+    if (slot < 0)
+      return;
+    this->last_adv_ms_ = now;
+    if (this->build_frame_((uint8_t) slot) >= 0) {
+      this->adv_last_ms_[slot] = now;
+      this->adv_idx_ = (uint8_t) slot;
+      this->apply_adv_();
+      ESP_LOGI(TAG, "上报 槽=%u fcnt=%lu", slot, (unsigned long) (this->next_fcnt_ - 1));
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// GATT
+// ---------------------------------------------------------------------------
+bool MiotT3Pro::is_auth_cmd_(const uint8_t *d, size_t len) const {
+  if (len == 1 && d[0] == 0xA4)
+    return true;
+  if (len != 4)
+    return false;
+  if (d[1] || d[2] || d[3])
+    return false;
+  return d[0] == 0x24 || (d[0] & 0x7F) == 0x22;
+}
+
+void MiotT3Pro::on_gatt_write(uint16_t chr, const std::vector<uint8_t> &data) {
+  if (data.empty())
+    return;
+  this->connected_ = true;
+  this->last_inbound_ms_ = millis();
+  const bool auth_cmd = chr == 0x0010 && this->is_auth_cmd_(data.data(), data.size());
+  ESP_LOGI(TAG, "GATT RX chr=%04X len=%u state=%d", chr, (unsigned) data.size(), this->auth_.state);
+  if (auth_cmd)
+    ESP_LOGI(TAG, "认证命令 0x%02X", data[0]);
+  else if (chr == 0x0010 && data.size() == 4 && data[0] == 0x13 &&
+           data[1] == 0 && data[2] == 0 && data[3] == 0)
+    ESP_LOGI(TAG, "观察到 0x0010 绑定确认写入 (0x13)，state=%d", this->auth_.state);
+  switch (chr) {
+    case 0x0010:
+      if (auth_cmd)
+        miot_auth_on_0010(&this->auth_, data.data(), data.size());
+      else
+        miot_device_on_rx(&this->dev_, data.data(), data.size());
+      break;
+    case 0x0019:
+      miot_auth_on_0019(&this->auth_, data.data(), data.size());
+      break;
+    case 0x001A:
+    case 0x001B:
+      miot_device_on_rx(&this->dev_, data.data(), data.size());
+      break;
+    default:
+      break;
+  }
+}
+
+void MiotT3Pro::on_connect(uint16_t conn_id) {
+  ESP_LOGI(TAG, "手机已连接 conn=%u", conn_id);
+  this->connected_ = true;
+  this->conn_id_ = conn_id;
+  this->att_mtu_ = 23;
+  this->last_inbound_ms_ = millis();
+}
+
+void MiotT3Pro::on_disconnect(uint16_t conn_id) {
+  ESP_LOGI(TAG, "手机断开 conn=%u", conn_id);
+  miot_auth_on_disconnect(&this->auth_);
+  miot_device_session_reset(&this->dev_);
+  this->connected_ = false;
+  this->conn_id_ = 0xFFFF;
+  this->was_logged_in_ = false;
+  this->build_frame_(this->adv_idx_);
+  this->apply_adv_();
+}
+
+void MiotT3Pro::gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
+                                    esp_ble_gatts_cb_param_t *param) {
+  (void) gatts_if;
+  switch (event) {
+    case ESP_GATTS_REG_EVT: {
+      if (param->reg.status == ESP_GATT_OK && param->reg.app_id == 0) {
+        // ESPHome enables Bluedroid in its loop, after component setup.
+        const esp_err_t err = esp_ble_gatt_set_local_mtu(247);
+        if (err == ESP_OK)
+          ESP_LOGD(TAG, "本地 ATT MTU 设为 247");
+        else
+          ESP_LOGW(TAG, "设置本地 ATT MTU 247 失败: %s", esp_err_to_name(err));
+      }
+      break;
+    }
+    case ESP_GATTS_MTU_EVT:
+      if (param->mtu.conn_id == this->conn_id_) {
+        this->att_mtu_ = param->mtu.mtu;
+        ESP_LOGI(TAG, "GATT MTU conn=%u mtu=%u", this->conn_id_, this->att_mtu_);
+      }
+      break;
+    case ESP_GATTS_ADD_CHAR_DESCR_EVT:
+      if (param->add_char_descr.status == ESP_GATT_OK &&
+          param->add_char_descr.descr_uuid.len == ESP_UUID_LEN_16 &&
+          param->add_char_descr.descr_uuid.uuid.uuid16 == ESP_GATT_UUID_CHAR_CLIENT_CONFIG)
+        ESP_LOGD(TAG, "GATT CCCD handle=0x%04X", param->add_char_descr.attr_handle);
+      break;
+    case ESP_GATTS_WRITE_EVT:
+      if (param->write.conn_id == this->conn_id_)
+        ESP_LOGD(TAG, "GATT write conn=%u handle=0x%04X len=%u", this->conn_id_, param->write.handle,
+                 param->write.len);
+      break;
+    case ESP_GATTS_CONGEST_EVT:
+      ESP_LOGW(TAG, "GATT congestion conn=%u active=%d", param->congest.conn_id, param->congest.congested);
+      break;
+    case ESP_GATTS_CONF_EVT:
+      if (param->conf.status != ESP_GATT_OK)
+        ESP_LOGW(TAG, "GATT send failed conn=%u handle=0x%04X status=0x%02X",
+                 param->conf.conn_id, param->conf.handle, param->conf.status);
+      break;
+    case ESP_GATTS_DISCONNECT_EVT:
+      ESP_LOGI(TAG, "GATT disconnect conn=%u reason=0x%02X", param->disconnect.conn_id,
+               param->disconnect.reason);
+      break;
+    default:
+      break;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 上报
+// ---------------------------------------------------------------------------
+void MiotT3Pro::push_all_props_(uint32_t now) {
+  miot_spec_value_t pc[4]{};
+  pc[0].siid = 7;
+  pc[0].piid = 1001;
+  pc[0].type = MIOT_TYPE_FLOAT;
+  pc[0].val.f = this->v_temp_;
+  pc[1].siid = 7;
+  pc[1].piid = 1002;
+  pc[1].type = MIOT_TYPE_U8;
+  pc[1].val.u8 = this->v_hum_;
+  pc[2].siid = 8;
+  pc[2].piid = 1029;
+  pc[2].type = MIOT_TYPE_U16;
+  pc[2].val.u16 = this->v_co2_;
+  pc[3].siid = 4;
+  pc[3].piid = 1003;
+  pc[3].type = MIOT_TYPE_U8;
+  pc[3].val.u8 = this->v_batt_;
+  // 电量在米家不重要：首次登录 3 次推送带上，之后 6h 一次，平时不发。
+  bool want_batt = this->login_push_count_ < 3 || (now - this->batt_push_ms_ >= ADV_BATT_MS);
+  if (want_batt)
+    this->batt_push_ms_ = now;
+  // 4 个属性一条 notify 约 34B，超过 BLE 23B 上限会被截断，末尾的电量永远收不到。
+  size_t cnt = want_batt ? 4 : 3;
+  for (size_t i = 0; i < cnt; i++) {
+    int rc = miot_device_send_props_changed(&this->dev_, &pc[i], 1);
+    ESP_LOGI(TAG, "spec 推送 %u.%u=%s rc=%d", pc[i].siid, pc[i].piid,
+             i == 0 ? "temp" : (i == 1 ? "hum" : (i == 2 ? "co2" : "batt")), rc);
+  }
+}
+
+int MiotT3Pro::notify_char_(esp32_ble_server::BLECharacteristic *c, const uint8_t *d,
+                            size_t len) {
+  if (c == nullptr || len == 0)
+    return -1;
+  if (len + 3 > this->att_mtu_) {
+    ESP_LOGW(TAG, "GATT notify 长度 %u 超过 ATT MTU %u", (unsigned) len, this->att_mtu_);
+    return -1;
+  }
+  if (!this->auth_.logged_in)
+    ESP_LOGD(TAG, "认证请求发送通知 chr=%04X len=%u state=%d", c == this->c10_ ? 0x0010 : 0x0019,
+             (unsigned) len, this->auth_.state);
+  c->set_value(d, len);
+  c->notify();
+  return 0;
+}
+
+int MiotT3Pro::notify_spec_(void *user, const uint8_t *d, size_t len) {
+  auto *self = static_cast<MiotT3Pro *>(user);
+  return self->notify_char_(self->c10_, d, len);
+}
+int MiotT3Pro::notify_0010_(void *user, const uint8_t *d, size_t len) {
+  auto *self = static_cast<MiotT3Pro *>(user);
+  return self->notify_char_(self->c10_, d, len);
+}
+int MiotT3Pro::notify_0019_(void *user, const uint8_t *d, size_t len) {
+  auto *self = static_cast<MiotT3Pro *>(user);
+  return self->notify_char_(self->c19_, d, len);
+}
+
+// ---------------------------------------------------------------------------
+// 传感器值
+// ---------------------------------------------------------------------------
+void MiotT3Pro::set_temperature(float v) {
+  if (std::isnan(v))
+    return;
+  this->v_temp_ = v;
+  t3pro_update(v, this->v_hum_, this->v_co2_, this->v_batt_);
+}
+
+void MiotT3Pro::set_humidity(float v) {
+  if (std::isnan(v))
+    return;
+  uint8_t h = (uint8_t) (v < 0 ? 0 : (v > 100 ? 100 : v));
+  this->v_hum_ = h;
+  this->has_humidity_ = true;
+  t3pro_update(this->v_temp_, this->v_hum_, this->v_co2_, this->v_batt_);
+}
+
+void MiotT3Pro::set_co2(float v) {
+  if (std::isnan(v) || v < 0)
+    return;
+  uint16_t c = (uint16_t) lroundf(v);
+  this->v_co2_ = c;
+  this->has_co2_ = true;
+  t3pro_update(this->v_temp_, this->v_hum_, this->v_co2_, this->v_batt_);
+}
+
+// ---------------------------------------------------------------------------
+// 重新配对 / 持久化
+// ---------------------------------------------------------------------------
+void MiotT3Pro::unbind_live() {
+  ESP_LOGW(TAG, "重新配对：清除绑定身份，切回未注册广播（不重启）");
+  nvs_handle_t h;
+  esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+  if (err == ESP_OK) {
+    err = nvs_erase_key(h, "ident");
+    if (err == ESP_ERR_NVS_NOT_FOUND)
+      err = ESP_OK;
+    if (err == ESP_OK)
+      err = nvs_commit(h);
+    nvs_close(h);
+  }
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "清除绑定身份失败: %s", esp_err_to_name(err));
+    return;
+  }
+  if (this->connected_)
+    miot_auth_on_disconnect(&this->auth_);
+  miot_device_session_reset(&this->dev_);
+  memset(&this->auth_.id, 0, sizeof(this->auth_.id));
+  this->auth_.id.pid = MIOT_PID;
+  memcpy(this->auth_.id.mac, this->mac_air_, 6);
+  this->auth_.bound = 0;
+  this->auth_.logged_in = 0;
+  this->was_bound_ = false;
+  this->was_logged_in_ = false;
+  this->connected_ = false;
+  this->conn_id_ = 0xFFFF;
+  this->hello_fcnt_ = 1;
+  this->build_frame_(0);
+  this->apply_adv_();
+  ESP_LOGW(TAG, "已切回 bound=0，网页按钮保留；erase rc=%d", (int) err);
+}
+
+bool MiotT3Pro::reserve_fcnt_() {
+  nvs_handle_t h;
+  esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "打开广播计数器存储失败: %s", esp_err_to_name(err));
+    return false;
+  }
+
+  // The stored limit is exclusive. After a reboot, the whole prior block is skipped.
+  uint32_t start = 0;
+  err = nvs_get_u32(h, NVS_FCNT_LIMIT, &start);
+  if (err == ESP_ERR_NVS_NOT_FOUND && this->fcnt_reserved_until_ == 0) {
+    uint32_t legacy = 0;
+    err = nvs_get_u32(h, "fcnt", &legacy);
+    if (err == ESP_ERR_NVS_NOT_FOUND)
+      err = ESP_OK;
+    if (err == ESP_OK) {
+      // v14 could use any value through 255. The original firmware saved every ten frames.
+      start = legacy < 256 ? 256 : legacy + 10;
+      if (start < legacy)
+        err = ESP_ERR_INVALID_STATE;
+    }
+  }
+  if (err == ESP_OK && (start < 256 || start < this->fcnt_reserved_until_ ||
+                        start > UINT32_MAX - FCNT_BLOCK_SIZE))
+    err = ESP_ERR_INVALID_STATE;
+  if (err == ESP_OK)
+    err = nvs_set_u32(h, NVS_FCNT_LIMIT, start + FCNT_BLOCK_SIZE);
+  if (err == ESP_OK)
+    err = nvs_commit(h);
+  nvs_close(h);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "预留广播计数器失败: %s", esp_err_to_name(err));
+    return false;
+  }
+
+  this->next_fcnt_ = start;
+  this->fcnt_reserved_until_ = start + FCNT_BLOCK_SIZE;
+  return true;
+}
+
+void MiotT3Pro::id_save_(void *user, const miot_auth_identity_t *id) {
+  (void) user;
+  nvs_handle_t h;
+  if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK)
+    return;
+  esp_err_t err = nvs_set_blob(h, "ident", id, sizeof(*id));
+  if (err == ESP_OK)
+    err = nvs_commit(h);
+  nvs_close(h);
+  ESP_LOGI(TAG, "身份已保存 rc=%d did=%02X%02X%02X%02X", (int) err, id->did[0], id->did[1],
+           id->did[2], id->did[3]);
+}
+
+bool MiotT3Pro::id_load_(void *user, miot_auth_identity_t *id) {
+  (void) user;
+  nvs_handle_t h;
+  if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK)
+    return false;
+  size_t len = sizeof(*id);
+  esp_err_t err = nvs_get_blob(h, "ident", id, &len);
+  nvs_close(h);
+  if (err != ESP_OK || len != sizeof(*id))
+    return false;
+  ESP_LOGI(TAG, "身份已载入 did=%02X%02X%02X%02X", id->did[0], id->did[1], id->did[2],
+           id->did[3]);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// port 回调
+// ---------------------------------------------------------------------------
+uint32_t MiotT3Pro::port_time_now_(void *user) {
+  (void) user;
+  return millis();
+}
+int MiotT3Pro::port_random_(void *user, uint8_t *out, size_t len) {
+  (void) user;
+  esp_fill_random(out, len);
+  return 0;
+}
+void MiotT3Pro::port_log_(void *user, int level, const char *tag, const char *fmt, ...) {
+  (void) user;
+  va_list ap;
+  va_start(ap, fmt);
+  char buf[192];
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (level == MIOT_LOG_ERROR)
+    ESP_LOGE(tag, "%s", buf);
+  else if (level == MIOT_LOG_WARN)
+    ESP_LOGW(tag, "%s", buf);
+  else
+    ESP_LOGI(tag, "%s", buf);
+}
+
+}  // namespace miot_t3pro
+}  // namespace esphome
