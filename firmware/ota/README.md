@@ -9,3 +9,5 @@
 升级后可能需要重新配网，若有废弃实体，删除设备重新添加或重启HA后删除实体均可。
 
 带t3pro支持以米家智能温湿度计3pro接入米家，当前仅支持不带ch2o的bry88ab151k升级
+
+BRY88AB151K 的 v18 固件自动识别 PM2005 和 PM2105。[下载 v18 OTA 固件](daikin-air-t3pro-v18.ota.bin) · [刷机和编译说明](../../miot-t3pro/esphome/)

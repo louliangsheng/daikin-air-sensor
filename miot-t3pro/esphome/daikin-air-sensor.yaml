@@ -1,0 +1,433 @@
+substitutions:
+  name: daikin-air-sensor
+  friendly: DAIKIN
+
+esphome:
+  name: ${name}
+  project:
+    name: "DAIKIN.BRY88AB151K"
+    version: "T3PRO-v18-gatt"
+  # ESPHome 也会把此后缀加到自定义 BLE 名称，导致扫描应答的厂商数据被截断。
+  name_add_mac_suffix: false
+  on_boot:
+    # 必须早于 WiFi/BLE 初始化，否则 esp_base_mac_addr_set 会失败
+    - priority: 800
+      then:
+        - lambda: |-
+            id(miot)->set_identity_mac();
+    # BLE server 的 service/characteristic 对象已生成，把句柄交给协议层
+    - priority: -100
+      then:
+        - lambda: |-
+            id(miot)->set_characteristics(id(chr0010), id(chr0019), id(chr001a), id(chr001b));
+
+# ---------------- BLE / 米家 (miot_t3pro) ----------------
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [miot_t3pro, cm1106, pm_auto]
+
+# 3 Pro 身份。名称不能加 MAC 后缀，否则米家扫码名称不匹配。
+esp32_ble:
+  name: MJWSD07MMC
+  max_connections: 1
+  enable_on_boot: true
+
+esp32_ble_server:
+  max_clients: 1
+  on_connect:
+    - lambda: |-
+        ::miot->on_connect(id);
+  on_disconnect:
+    - lambda: |-
+        ::miot->on_disconnect(id);
+  services:
+    # Use the same 16-bit ATT UUIDs as the upstream firmware.
+    - uuid: "FE95"
+      advertise: true
+      characteristics:
+        - uuid: "0010"
+          id: chr0010
+          write: true
+          write_no_response: true
+          notify: true
+          on_write:
+            - lambda: |-
+                ::miot->on_gatt_write(0x0010, x);
+        - uuid: "0019"
+          id: chr0019
+          write: true
+          write_no_response: true
+          notify: true
+          on_write:
+            - lambda: |-
+                ::miot->on_gatt_write(0x0019, x);
+        - uuid: "001A"
+          id: chr001a
+          write: true
+          write_no_response: true
+          notify: true
+          on_write:
+            - lambda: |-
+                ::miot->on_gatt_write(0x001A, x);
+        - uuid: "001B"
+          id: chr001b
+          write: true
+          write_no_response: true
+          on_write:
+            - lambda: |-
+                ::miot->on_gatt_write(0x001B, x);
+
+miot_t3pro:
+  id: miot
+# ---------------- BLE / 米家 结束 ----------------
+
+esp32:
+  board: nodemcu-32s
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_MBEDTLS_CCM_C: y
+      CONFIG_MBEDTLS_HKDF_C: y
+      CONFIG_LWIP_MAX_SOCKETS: "16"
+      CONFIG_COMPILER_OPTIMIZATION_SIZE: y
+
+wifi:
+  # ssid: 'L' #填写自己的WiFi及密码
+  # password: '1234567890'
+  ap:
+    ssid: "DAIKIN Fallback Hotspot"
+
+captive_portal:
+
+api:
+  reboot_timeout: 0s
+
+ota:
+
+web_server:
+  port: 80
+
+logger:
+  logs:
+    hdc1080: WARN
+    sgp30: WARN
+    sensor: WARN
+    component: ERROR
+
+# bluetooth_proxy:  #需要蓝牙代理功能可以打开
+#   active: true
+# esp32_ble_tracker:
+
+# ---------------- 总线 ----------------
+uart:
+  - id: cm1106_uart
+    rx_pin: 16
+    tx_pin: 17
+    baud_rate: 9600
+
+i2c:
+  - id: pm25_bus
+    sda: 23
+    scl: 22
+    frequency: 100kHz
+    scan: true
+  - id: th_bus
+    sda: 19
+    scl: 21
+    scan: true
+
+# ---------------- 传感器 ----------------
+sensor:
+  # CO2：CM1106（ESPHome 官方组件，UART 9600）
+  - platform: cm1106
+    id: co2_cm1106
+    uart_id: cm1106_uart
+    update_interval: 6s
+    # automatic_baseline_calibration: false   # 需要关闭 ABC 时取消注释
+    co2:
+      name: "${friendly} CO2 Sensor"
+      id: co2sensor
+      device_class: carbon_dioxide
+      state_class: measurement
+      unit_of_measurement: "ppm"
+      on_value:
+        - lambda: |-
+            id(miot)->set_co2(x);
+
+  # PM2.5：从 I²C 数据帧识别 PM2005 或 PM2105。
+  - platform: pm_auto
+    id: pm25_dev
+    i2c_id: pm25_bus
+    update_interval: 15s
+    pm_2_5:
+      name: "${friendly} PM2.5 Sensor"
+      id: pm25sensor
+      device_class: pm25
+      state_class: measurement
+      unit_of_measurement: "µg/m³"
+
+  - platform: sgp30
+    i2c_id: th_bus
+    compensation:
+      temperature_source: temperature
+      humidity_source: humidity
+    eco2:
+      id: eco2sensor
+      internal: true
+    tvoc:
+      name: "${friendly} TVOC Sensor"
+      id: tvocsensor
+      device_class: volatile_organic_compounds
+      unit_of_measurement: "µg/m³"
+      filters:
+        - throttle: 15s
+        - lambda: |-
+            return std::min(x * id(tvocmultiply).state, id(tvocmax).state);
+
+  - platform: hdc1080
+    i2c_id: th_bus
+    update_interval: 6s
+    temperature:
+      name: "${friendly} Temperature Sensor"
+      id: temperature
+      filters:
+        - lambda: return x - id(temperatureoffset).state;
+      on_value:
+        - lambda: |-
+            id(miot)->set_temperature(x);
+    humidity:
+      name: "${friendly} Humidity Sensor"
+      id: humidity
+      filters:
+        - lambda: return x * id(humiditymultiply).state;
+        - clamp:
+            max_value: 100
+      on_value:
+        - lambda: |-
+            id(miot)->set_humidity(x);
+
+  - platform: wifi_signal
+    name: "${friendly} Signal"
+
+# ---------------- 开关 ----------------
+switch:
+  - platform: template
+    name: "${friendly} LED Indicator"
+    restore_mode: RESTORE_DEFAULT_OFF
+    icon: mdi:led-off
+    id: indicator
+    optimistic: true
+
+  - platform: gpio
+    pin: 4
+    id: co2led
+    internal: true
+  - platform: gpio
+    pin: 32
+    id: tvocch2oled
+    internal: true
+  - platform: gpio
+    pin: 33
+    id: pm25led
+    internal: true
+
+status_led:
+  pin: 25
+
+# ---------------- 可调参数 ----------------
+number:
+  - platform: template
+    name: "${friendly} Threshold CO2"
+    entity_category: config
+    id: co2threshold
+    optimistic: true
+    unit_of_measurement: "ppm"
+    min_value: 400
+    max_value: 5000
+    step: 100
+    initial_value: 1000
+    restore_value: true
+
+  - platform: template
+    name: "${friendly} Threshold PM2.5"
+    entity_category: config
+    id: pm25threshold
+    optimistic: true
+    unit_of_measurement: "µg/m³"
+    min_value: 0
+    max_value: 200
+    step: 10
+    initial_value: 50
+    restore_value: true
+
+  - platform: template
+    name: "${friendly} Threshold TVOC"
+    entity_category: config
+    id: tvocthreshold
+    optimistic: true
+    unit_of_measurement: "µg/m³"
+    min_value: 0
+    max_value: 20000
+    step: 1000
+    initial_value: 1000
+    restore_value: true
+
+  - platform: template
+    name: "${friendly} TVOC MAX"
+    entity_category: config
+    id: tvocmax
+    optimistic: true
+    unit_of_measurement: "µg/m³"
+    min_value: 5000
+    max_value: 20000
+    step: 1000
+    initial_value: 10000
+    restore_value: true
+
+  - platform: template
+    name: "${friendly} TVOC Multiply"
+    entity_category: config
+    id: tvocmultiply
+    optimistic: true
+    min_value: 1
+    max_value: 5
+    step: 0.1
+    initial_value: 3
+    restore_value: true
+
+  - platform: template
+    name: "${friendly} Humidity Multiply"
+    entity_category: config
+    id: humiditymultiply
+    optimistic: true
+    min_value: 1
+    max_value: 1.6
+    step: 0.01
+    initial_value: 1.4
+    restore_value: true
+
+  - platform: template
+    name: "${friendly} Temperature Offset"
+    entity_category: config
+    id: temperatureoffset
+    optimistic: true
+    min_value: 0
+    max_value: 10
+    step: 0.1
+    initial_value: 6
+    restore_value: true
+
+  # 米家广播轮发间隔（秒），每次发送一个属性。
+  - platform: template
+    name: "${friendly} MiBeacon Min Gap"
+    entity_category: config
+    id: advmingap
+    optimistic: true
+    unit_of_measurement: "s"
+    min_value: 5
+    max_value: 120
+    step: 5
+    initial_value: 15
+    restore_value: true
+    on_value:
+      - lambda: |-
+          id(miot)->set_adv_min_gap((uint32_t) (x * 1000.0f));
+
+# ---------------- 二进制传感器 ----------------
+binary_sensor:
+  # LED 指示逻辑：指示灯开关打开 且 数值超过阈值 时点亮对应 LED
+  - platform: template
+    internal: true
+    id: co2lambda
+    lambda: |-
+      if (!id(indicator).state) {
+        return false;
+      }
+      return id(co2sensor).state > id(co2threshold).state;
+    on_press:
+      then:
+        - switch.turn_on: co2led
+    on_release:
+      then:
+        - switch.turn_off: co2led
+
+  - platform: template
+    internal: true
+    id: pm25lambda
+    lambda: |-
+      if (!id(indicator).state) {
+        return false;
+      }
+      return id(pm25sensor).state > id(pm25threshold).state;
+    on_press:
+      then:
+        - switch.turn_on: pm25led
+    on_release:
+      then:
+        - switch.turn_off: pm25led
+
+  - platform: template
+    internal: true
+    id: tvocch2olambda
+    lambda: |-
+      if (!id(indicator).state) {
+        return false;
+      }
+      return id(tvocsensor).state > id(tvocthreshold).state;
+    on_press:
+      then:
+        - switch.turn_on: tvocch2oled
+    on_release:
+      then:
+        - switch.turn_off: tvocch2oled
+
+  # CO2 持续 400ppm 并保持 5 分钟会自动校准
+  - platform: template
+    internal: true
+    id: co2_calibration
+    lambda: |-
+      return id(co2sensor).state == 400;
+    filters:
+      - delayed_on: 5min
+    on_press:
+      then:
+        - cm1106.calibrate_zero: co2_cm1106
+
+  - platform: gpio
+    pin: 34
+    id: RESET
+    internal: true
+    filters:
+      - delayed_on: 7s
+    on_press:
+      then:
+        - lambda: |-
+            id(miot)->unbind_live();
+
+# ---------------- 按钮 ----------------
+button:
+  - platform: template
+    name: "米家重新配对"
+    id: miot_repair
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          id(miot)->unbind_live();
+
+  - platform: restart
+    name: "${friendly} Restart"
+    entity_category: diagnostic
+
+  # 按下后会将当前环境CO2浓度设置为基准400ppm，按下时请确保放入室外或此时CO2浓度足够低
+  - platform: template
+    name: "${friendly} CO2 Calibration"
+    entity_category: diagnostic
+    on_press:
+      then:
+        - cm1106.calibrate_zero: co2_cm1106
+
+  - platform: factory_reset
+    id: reset
+    internal: true
