@@ -63,7 +63,7 @@ void CM1106Component::update() {
   // 官方逻辑一见 bit0 就 return，导致 CO2 永远发不出去、日志满屏 Preheating。
   // 改为：bit0 只做 DEBUG 记录，数据照常发布；其它状态位仍告警。
   if (status & 0x1) {
-    ESP_LOGD(TAG, "Preheating flag; CO₂=%uppm（照常发布）", ppm);
+    ESP_LOGD(TAG, "Preheating flag set, reporting CO2=%u ppm", ppm);
   } else if (status) {
     ESP_LOGW(TAG, "Status: %02X", status);
   }
