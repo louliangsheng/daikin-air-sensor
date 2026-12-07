@@ -6,10 +6,22 @@ esphome:
   name: ${name}
   project:
     name: "DAIKIN.BRY88AB151K"
-    version: "T3PRO-v18-gatt"
+    version: "T3PRO-v19.1-en"
   # ESPHome 也会把此后缀加到自定义 BLE 名称，导致扫描应答的厂商数据被截断。
   name_add_mac_suffix: false
   on_boot:
+    # Copy the v19 slider setting before TemplateNumber restores its new preference.
+    - priority: 801
+      then:
+        - lambda: |-
+            constexpr uint32_t legacy_pm_interval_key = 2427821588U;
+            float minutes;
+            auto current = id(pm25_interval).make_entity_preference<float>();
+            if (!current.load(&minutes)) {
+              auto legacy = esphome::global_preferences->make_preference<float>(legacy_pm_interval_key);
+              if (legacy.load(&minutes) && minutes >= 0.0f && minutes <= 60.0f)
+                current.save(&minutes);
+            }
     # 必须早于 WiFi/BLE 初始化，否则 esp_base_mac_addr_set 会失败
     - priority: 800
       then:
@@ -160,7 +172,7 @@ sensor:
   - platform: pm_auto
     id: pm25_dev
     i2c_id: pm25_bus
-    update_interval: 15s
+    update_interval: 1s
     pm_2_5:
       name: "${friendly} PM2.5 Sensor"
       id: pm25sensor
@@ -238,6 +250,22 @@ status_led:
 
 # ---------------- 可调参数 ----------------
 number:
+  - platform: template
+    name: "${friendly} PM2.5 Sampling Interval"
+    id: pm25_interval
+    entity_category: config
+    device_class: duration
+    mode: slider
+    unit_of_measurement: min
+    min_value: 0
+    max_value: 60
+    step: 1
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+    on_value:
+      - lambda: id(pm25_dev)->set_interval_minutes(x);
+
   - platform: template
     name: "${friendly} Threshold CO2"
     entity_category: config
@@ -409,7 +437,7 @@ binary_sensor:
 # ---------------- 按钮 ----------------
 button:
   - platform: template
-    name: "米家重新配对"
+    name: "Mi Home Re-pair"
     id: miot_repair
     entity_category: diagnostic
     on_press:
