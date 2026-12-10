@@ -16,6 +16,8 @@ extern "C" void miot_port_esp32_crypto_init(void);
 #include "esp_mac.h"
 #include "esp_random.h"
 #include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -144,8 +146,13 @@ void MiotT3Pro::set_info_characteristics(esp32_ble_server::BLECharacteristic *c0
   }
   if (c14 != nullptr) {
     c14->on_read([this](uint16_t) {
-      this->c14_->set_value(this->auth_.id.bind_key, sizeof(this->auth_.id.bind_key));
-      ESP_LOGD(TAG, "GATT read 0014 beacon_key");
+      if (this->auth_.bound) {
+        this->c14_->set_value(this->auth_.id.bind_key, sizeof(this->auth_.id.bind_key));
+      } else {
+        static const uint8_t zero16[16] = {0};
+        this->c14_->set_value(zero16, sizeof(zero16));
+      }
+      ESP_LOGD(TAG, "GATT read 0014 beacon_key bound=%d", this->auth_.bound);
     });
   }
   const uint8_t zero = 0;
@@ -624,6 +631,10 @@ int MiotT3Pro::notify_char_(esp32_ble_server::BLECharacteristic *c, const uint8_
              (unsigned) len, this->auth_.state);
   c->set_value(d, len);
   c->notify();
+  // Pace auth/ag2 notifications to avoid Bluedroid TX queue congestion during 11-frame ECDH bursts
+  // when Wi-Fi SoftAP shares the 2.4GHz radio with BLE.
+  if (!this->auth_.logged_in)
+    vTaskDelay(pdMS_TO_TICKS(15));
   return 0;
 }
 
