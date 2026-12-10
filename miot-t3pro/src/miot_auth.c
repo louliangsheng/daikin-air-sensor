@@ -261,8 +261,8 @@ static void ra_on_data(miot_auth_t *a, const uint8_t *d, size_t len)
         return;
     }
     if ((a->state == MIOT_AUTH_ST_REG_CERT || a->state == MIOT_AUTH_ST_REG_ENCDATA) &&
-        (len == 24 || len == 163)) {
-        register_on_cert(a, len);                    /* 24B 旧版 / 163B(11.9.623 ag2 pkg=7) */
+        (len == 24 || len >= 160)) {
+        register_on_cert(a, len);                    /* 24B 旧版 / 完整云证书（实测 22 帧 ~379B） */
         return;
     }
     if (len == 4 && d[0] == 0x13 && d[1] == 0 && d[2] == 0 && d[3] == 0) {

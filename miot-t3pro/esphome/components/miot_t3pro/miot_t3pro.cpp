@@ -126,11 +126,15 @@ void MiotT3Pro::set_info_characteristics(esp32_ble_server::BLECharacteristic *c0
   }
   if (c13 != nullptr) {
     c13->on_read([this](uint16_t) {
-      size_t n = sizeof(this->auth_.id.did);
-      while (n > 0 && this->auth_.id.did[n - 1] == 0x00)
-        n--;
+      size_t off = 0;
+      size_t end = sizeof(this->auth_.id.did);
+      while (off < end && this->auth_.id.did[off] == 0x00)
+        off++;
+      while (end > off && this->auth_.id.did[end - 1] == 0x00)
+        end--;
+      const size_t n = end - off;
       if (n > 0) {
-        this->c13_->set_value(this->auth_.id.did, n);
+        this->c13_->set_value(this->auth_.id.did + off, n);
       } else {
         static const uint8_t zero20[20] = {0};
         this->c13_->set_value(zero20, sizeof(zero20));
