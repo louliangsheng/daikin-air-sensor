@@ -62,16 +62,24 @@ class WinsenZE08Sensor : public PollingComponent, public UARTDevice {
     }
 
     void update() override {
+      while (this->available()) {
+        this->read();
+      }
       write_array(ZE08_QUESTION, sizeof(ZE08_QUESTION));
+      flush();
       unsigned char buf[9];
-      if (this->available() != sizeof(buf)) {
+      if (!read_array(buf, sizeof(buf))) {
         #ifdef  ZE08_DEBUG
-        ESP_LOGE(TAGZE08, "Bad response from ZE08! received %d bytes.", this->available());
+        ESP_LOGE(TAGZE08, "Bad response from ZE08! failed to read 9 bytes.");
         #endif
-        //this->mark_failed();
         return;
       }
-      read_array(buf, sizeof(buf));
+      if (buf[0] != 0xFF || buf[1] != 0x86) {
+        #ifdef  ZE08_DEBUG
+        ESP_LOGE(TAGZE08, "Unexpected header from ZE08: %02X %02X", buf[0], buf[1]);
+        #endif
+        return;
+      }
       // message of 9 bytes, same reading two units:
       //       ug/m3            ppb
       // st cm high low res res high low ch
@@ -86,6 +94,7 @@ class WinsenZE08Sensor : public PollingComponent, public UARTDevice {
         #ifdef  ZE08_DEBUG
         ESP_LOGE(TAGZE08, "Bad checksum from ZE08! received %d != %d.", buf[8], checksum_calc);
         #endif
+        return;
       }
       ch2o_ppb_->publish_state(concentration_ugm3);
       //ch2o_ppb_->publish_state(concentration_ppb);

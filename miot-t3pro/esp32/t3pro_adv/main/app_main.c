@@ -176,17 +176,7 @@ static bool id_load(void *user, miot_auth_identity_t *id)
     return true;
 }
 
-/* frame_cnt 掉电不回跳（防重放），每 10 帧落一次盘 */
-static void fcnt_load(void)
-{
-    nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) { s_fcnt = 1; return; }
-    uint32_t v = 0;
-    if (nvs_get_u32(h, NVS_KEY_FCNT, &v) != ESP_OK) v = 1;
-    nvs_close(h);
-    s_fcnt = v;
-}
-
+/* frame_cnt 掉电不回跳（防重放）：开机跳过未落盘窗口并立即落盘 */
 static void fcnt_save(void)
 {
     nvs_handle_t h;
@@ -194,6 +184,18 @@ static void fcnt_save(void)
     nvs_set_u32(h, NVS_KEY_FCNT, s_fcnt);
     nvs_commit(h);
     nvs_close(h);
+}
+
+static void fcnt_load(void)
+{
+    nvs_handle_t h;
+    uint32_t v = 0;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u32(h, NVS_KEY_FCNT, &v);
+        nvs_close(h);
+    }
+    s_fcnt = (v <= UINT32_MAX - 256u) ? (v + 256u) : 1u;
+    fcnt_save();
 }
 
 /* ---------------- 日志与随机数 ---------------- */
@@ -267,9 +269,9 @@ static int build_frame(int idx)
         break;
     default:
         /* 第三槽在 CO₂ 与电量之间交替：四个对象一帧装不下，真机也是分帧发的。
-         * CO₂ 用 0x601D u16 ppm，电量用 0x4803 u8 %。 */
+         * CO₂ 用 0x601D u16 ppm，电量用 0x5003 u8 %（3 Pro 4.1003）。 */
         if (s_fcnt % 2) n = miot_beacon_obj_u16(objs, MB_OBJ_CO2_U16, v_co2);
-        else            n = miot_beacon_obj_u8 (objs, MB_OBJ_BATT_U8_48, v_batt);
+        else            n = miot_beacon_obj_u8 (objs, MB_OBJ_BATT_U8_50, v_batt);
         break;
     }
 
@@ -569,6 +571,8 @@ void app_main(void)
     ap.load        = id_load;
     ap.random      = port_random;
     miot_auth_init(&s_auth, &ap);
+    s_auth.id.pid = T3PRO_PID;
+    memcpy(s_auth.id.mac, s_mac_air, 6);
 
     /* ECDH 预生成：ESP32-C3 上约 390ms，放在 0xA2 处理里会让 device info
      * 迟到、App 以 -51 断开 */

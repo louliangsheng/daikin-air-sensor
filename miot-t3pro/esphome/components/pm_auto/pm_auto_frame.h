@@ -13,7 +13,7 @@ inline uint16_t read_pm(const uint8_t *data) {
 inline bool read_measurement(const uint8_t (&frame)[12], FrameLayout layout, uint16_t &pm25) {
   // Offsets match ESPHome's PM2005/PM2105 component.
   const uint8_t status = layout == FrameLayout::PM2005 ? 3 : 2;
-  if (frame[status] != 0x80)
+  if (frame[status - 2] != 0x16 || frame[status] != 0x80)
     return false;
 
   const uint16_t pm1 = read_pm(frame + status + 1);

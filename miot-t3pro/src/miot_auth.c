@@ -213,10 +213,11 @@ static void register_on_encrypted_did(miot_auth_t *a, const uint8_t *d, size_t l
 {
     static const uint8_t iv12[12] = { 0x10,0x11,0x12,0x13,0x14,0x15,
                                       0x16,0x17,0x18,0x19,0x1a,0x1b };
-    uint8_t out[128];
+    uint8_t out[128] = { 0 };
     for (int off = 0; off <= 4; off += 2) {
         if ((size_t)off + 5 > len) break;
         size_t clen = len - (size_t)off;
+        if (clen - 4 > sizeof(out)) continue;
         if (miot_ccm_decrypt(a->id.dev_key, iv12, (const uint8_t *)"devID", 5,
                              d + off, clen - 4, out) == 0) {
             memcpy(a->id.did, out, 20);
@@ -714,7 +715,10 @@ void miot_auth_on_0019(miot_auth_t *a, const uint8_t *d, size_t len)
     /* ---- 第 2 层：ag2 数据帧 [fno 1B][00][chunk<=18] ---- */
     if (len >= 2 && d[1] == 0x00 && d[0] >= 1 && d[0] <= 64 && a->ag_expect > 0) {
         size_t chunk = len - 2;
-        if (a->ag_len + chunk > sizeof(a->ag_buf)) { a->ag_len = 0; a->ag_got = 0; return; }
+        if (a->ag_len + chunk > sizeof(a->ag_buf)) {
+            a->ag_len = 0; a->ag_got = 0; a->ag_expect = 0;
+            return;
+        }
         memcpy(a->ag_buf + a->ag_len, d + 2, chunk);
         a->ag_len += chunk;
         a->ag_got++;
@@ -860,6 +864,8 @@ void miot_auth_on_disconnect(miot_auth_t *a)
     a->chan_ready = 0;
     a->info_sent = 0;                  /* 新连接要重新交一次 device info */
     a->info_at_ms = 0;
+    a->reg_resend_tries = 0;
+    a->reg_resend_at_ms = 0;
     a->tx_n = 0;
     a->tx_i = 0;
     memset(a->session, 0, sizeof(a->session));

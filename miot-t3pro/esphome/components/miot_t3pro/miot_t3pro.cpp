@@ -307,7 +307,7 @@ bool MiotT3Pro::is_auth_cmd_(const uint8_t *d, size_t len) const {
     return false;
   if (d[1] || d[2] || d[3])
     return false;
-  return d[0] == 0x24 || (d[0] & 0x7F) == 0x22;
+  return d[0] == 0x24 || d[0] == 0x13 || (d[0] & 0x7F) == 0x22;
 }
 
 void MiotT3Pro::on_gatt_write(uint16_t chr, const std::vector<uint8_t> &data) {
@@ -414,32 +414,43 @@ void MiotT3Pro::gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t ga
 // ---------------------------------------------------------------------------
 void MiotT3Pro::push_all_props_(uint32_t now) {
   miot_spec_value_t pc[4]{};
-  pc[0].siid = 7;
-  pc[0].piid = 1001;
-  pc[0].type = MIOT_TYPE_FLOAT;
-  pc[0].val.f = this->v_temp_;
-  pc[1].siid = 7;
-  pc[1].piid = 1002;
-  pc[1].type = MIOT_TYPE_U8;
-  pc[1].val.u8 = this->v_hum_;
-  pc[2].siid = 8;
-  pc[2].piid = 1029;
-  pc[2].type = MIOT_TYPE_U16;
-  pc[2].val.u16 = this->v_co2_;
-  pc[3].siid = 4;
-  pc[3].piid = 1003;
-  pc[3].type = MIOT_TYPE_U8;
-  pc[3].val.u8 = this->v_batt_;
+  const char *names[4]{};
+  size_t cnt = 0;
+  if (!std::isnan(this->v_temp_)) {
+    pc[cnt].siid = 7;
+    pc[cnt].piid = 1001;
+    pc[cnt].type = MIOT_TYPE_FLOAT;
+    pc[cnt].val.f = this->v_temp_;
+    names[cnt++] = "temp";
+  }
+  if (this->has_humidity_) {
+    pc[cnt].siid = 7;
+    pc[cnt].piid = 1002;
+    pc[cnt].type = MIOT_TYPE_U8;
+    pc[cnt].val.u8 = this->v_hum_;
+    names[cnt++] = "hum";
+  }
+  if (this->has_co2_) {
+    pc[cnt].siid = 8;
+    pc[cnt].piid = 1029;
+    pc[cnt].type = MIOT_TYPE_U16;
+    pc[cnt].val.u16 = this->v_co2_;
+    names[cnt++] = "co2";
+  }
   // 电量在米家不重要：首次登录 3 次推送带上，之后 6h 一次，平时不发。
   bool want_batt = this->login_push_count_ < 3 || (now - this->batt_push_ms_ >= ADV_BATT_MS);
-  if (want_batt)
+  if (want_batt) {
     this->batt_push_ms_ = now;
+    pc[cnt].siid = 4;
+    pc[cnt].piid = 1003;
+    pc[cnt].type = MIOT_TYPE_U8;
+    pc[cnt].val.u8 = this->v_batt_;
+    names[cnt++] = "batt";
+  }
   // 4 个属性一条 notify 约 34B，超过 BLE 23B 上限会被截断，末尾的电量永远收不到。
-  size_t cnt = want_batt ? 4 : 3;
   for (size_t i = 0; i < cnt; i++) {
     int rc = miot_device_send_props_changed(&this->dev_, &pc[i], 1);
-    ESP_LOGI(TAG, "MIoT spec report %u.%u=%s rc=%d", pc[i].siid, pc[i].piid,
-             i == 0 ? "temp" : (i == 1 ? "hum" : (i == 2 ? "co2" : "batt")), rc);
+    ESP_LOGI(TAG, "MIoT spec report %u.%u=%s rc=%d", pc[i].siid, pc[i].piid, names[i], rc);
   }
 }
 
@@ -519,8 +530,11 @@ void MiotT3Pro::unbind_live() {
     ESP_LOGE(TAG, "Could not clear the binding identity (%s)", esp_err_to_name(err));
     return;
   }
-  if (this->connected_)
+  if (this->connected_) {
+    if (this->conn_id_ != 0xFFFF && esp32_ble_server::global_ble_server != nullptr)
+      esp_ble_gatts_close(esp32_ble_server::global_ble_server->get_gatts_if(), this->conn_id_);
     miot_auth_on_disconnect(&this->auth_);
+  }
   miot_device_session_reset(&this->dev_);
   memset(&this->auth_.id, 0, sizeof(this->auth_.id));
   this->auth_.id.pid = MIOT_PID;

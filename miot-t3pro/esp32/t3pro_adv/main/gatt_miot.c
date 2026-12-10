@@ -40,7 +40,7 @@ static int is_auth_cmd(const uint8_t *d, uint16_t len)
     if (len == 1 && d[0] == 0xA4) return 1;                    /* 建链 */
     if (len != 4) return 0;
     if (d[1] || d[2] || d[3]) return 0;
-    return d[0] == 0x24 || (d[0] & 0x7F) == 0x22;              /* LOGIN / REGISTER */
+    return d[0] == 0x24 || d[0] == 0x13 || (d[0] & 0x7F) == 0x22; /* LOGIN / BIND_OK / REGISTER */
 }
 
 static int gatt_access(uint16_t conn_handle, uint16_t attr_handle,
