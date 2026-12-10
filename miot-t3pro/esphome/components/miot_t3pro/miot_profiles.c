@@ -156,7 +156,7 @@ int scale_s400_report_step_ex(miot_device_t *dev, int step,
                               uint32_t weight_01g, uint32_t impedance_01, uint32_t ts,
                               uint8_t weight_done_status)
 {
-    char s[160];
+    char s[MIOT_SPEC_MAX_STR + 1];
     uint32_t w = s400_kg10(weight_01g);
 
     if (step < 0 || step >= SCALE_S400_STEPS) return -1;

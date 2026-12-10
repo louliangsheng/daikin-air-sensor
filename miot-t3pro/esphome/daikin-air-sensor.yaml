@@ -32,6 +32,8 @@ esphome:
       then:
         - lambda: |-
             id(miot)->set_characteristics(id(chr0010), id(chr0019), id(chr001a), id(chr001b));
+            id(miot)->set_info_characteristics(id(chr0002), id(chr0004), id(chr0013),
+                                               id(chr0014), id(chr0016), id(chr0017), id(chr0018));
 
 # ---------------- BLE / 米家 (miot_t3pro) ----------------
 external_components:
@@ -55,10 +57,21 @@ esp32_ble_server:
     - lambda: |-
         ::miot->on_disconnect(id);
   services:
-    # Use the same 16-bit ATT UUIDs as the upstream firmware.
+    # Match real 3 Pro 12-characteristic 0xFE95 GATT layout for Mi Home direct connect.
     - uuid: "FE95"
       advertise: true
       characteristics:
+        - uuid: "0001"
+          id: chr0001
+          write: true
+          write_no_response: true
+          notify: true
+        - uuid: "0002"
+          id: chr0002
+          read: true
+        - uuid: "0004"
+          id: chr0004
+          read: true
         - uuid: "0010"
           id: chr0010
           write: true
@@ -67,6 +80,35 @@ esp32_ble_server:
           on_write:
             - lambda: |-
                 ::miot->on_gatt_write(0x0010, x);
+        - uuid: "0013"
+          id: chr0013
+          read: true
+          write: true
+          write_no_response: true
+          on_write:
+            - lambda: |-
+                ::miot->on_gatt_write(0x0013, x);
+        - uuid: "0014"
+          id: chr0014
+          read: true
+        - uuid: "0016"
+          id: chr0016
+          read: true
+          write: true
+          write_no_response: true
+          notify: true
+        - uuid: "0017"
+          id: chr0017
+          read: true
+          write: true
+          write_no_response: true
+          notify: true
+        - uuid: "0018"
+          id: chr0018
+          read: true
+          write: true
+          write_no_response: true
+          notify: true
         - uuid: "0019"
           id: chr0019
           write: true
@@ -87,6 +129,7 @@ esp32_ble_server:
           id: chr001b
           write: true
           write_no_response: true
+          notify: true
           on_write:
             - lambda: |-
                 ::miot->on_gatt_write(0x001B, x);
@@ -102,12 +145,13 @@ esp32:
     sdkconfig_options:
       CONFIG_MBEDTLS_CCM_C: y
       CONFIG_MBEDTLS_HKDF_C: y
-      CONFIG_LWIP_MAX_SOCKETS: "16"
+      CONFIG_LWIP_MAX_SOCKETS: "20"
       CONFIG_COMPILER_OPTIMIZATION_SIZE: y
 
 wifi:
   # ssid: 'L' #填写自己的WiFi及密码
   # password: '1234567890'
+  reboot_timeout: 0s
   ap:
     ssid: "DAIKIN Fallback Hotspot"
 
@@ -230,6 +274,13 @@ switch:
     restore_mode: RESTORE_DEFAULT_OFF
     icon: mdi:led-off
     id: indicator
+    optimistic: true
+
+  - platform: template
+    name: "${friendly} CO2 Auto Zero Calibration"
+    entity_category: config
+    restore_mode: RESTORE_DEFAULT_OFF
+    id: co2_auto_calibration
     optimistic: true
 
   - platform: gpio
@@ -411,12 +462,12 @@ binary_sensor:
       then:
         - switch.turn_off: tvocch2oled
 
-  # CO2 持续 400ppm 并保持 5 分钟会自动校准
+  # 仅在显式开启自动校准开关且 CO2 持续 400ppm 满 5 分钟时触发零点校准，防止异常钳位误校准
   - platform: template
     internal: true
     id: co2_calibration
     lambda: |-
-      return id(co2sensor).state == 400;
+      return id(co2_auto_calibration).state && id(co2sensor).state == 400;
     filters:
       - delayed_on: 5min
     on_press:
@@ -428,14 +479,30 @@ binary_sensor:
     id: RESET
     internal: true
     filters:
-      - delayed_on: 7s
-    on_press:
+      - delayed_on_off: 20ms
+    on_click:
+      min_length: 40ms
+      max_length: 3000ms
       then:
         - lambda: |-
-            id(miot)->unbind_live();
+            id(miot)->trigger_wake();
+    on_multi_click:
+      - timing:
+          - ON for at least 7s
+        then:
+          - lambda: |-
+              id(miot)->unbind_live();
 
 # ---------------- 按钮 ----------------
 button:
+  - platform: template
+    name: "Mi Home BLE Wake"
+    id: miot_wake
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          id(miot)->trigger_wake();
+
   - platform: template
     name: "Mi Home Re-pair"
     id: miot_repair

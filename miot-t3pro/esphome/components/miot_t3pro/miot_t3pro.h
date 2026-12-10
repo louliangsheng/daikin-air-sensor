@@ -29,6 +29,13 @@ class MiotT3Pro : public Component {
                            esp32_ble_server::BLECharacteristic *c19,
                            esp32_ble_server::BLECharacteristic *c1a,
                            esp32_ble_server::BLECharacteristic *c1b);
+  void set_info_characteristics(esp32_ble_server::BLECharacteristic *c02,
+                                esp32_ble_server::BLECharacteristic *c04,
+                                esp32_ble_server::BLECharacteristic *c13,
+                                esp32_ble_server::BLECharacteristic *c14,
+                                esp32_ble_server::BLECharacteristic *c16,
+                                esp32_ble_server::BLECharacteristic *c17,
+                                esp32_ble_server::BLECharacteristic *c18);
   void on_connect(uint16_t conn_id);
   void on_disconnect(uint16_t conn_id);
   void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
@@ -38,6 +45,7 @@ class MiotT3Pro : public Component {
   void set_temperature(float v);
   void set_humidity(float v);
   void set_co2(float v);
+  void trigger_wake(uint32_t duration_ms = 120000);
   void unbind_live();
 
  protected:
@@ -54,6 +62,7 @@ class MiotT3Pro : public Component {
   static int notify_0019_(void *user, const uint8_t *d, size_t len);
   static void id_save_(void *user, const miot_auth_identity_t *id);
   static bool id_load_(void *user, miot_auth_identity_t *id);
+  static bool spec_get_(void *user, uint8_t siid, uint16_t piid, miot_spec_value_t *out);
 
   int pick_adv_slot_(uint32_t now);
   bool adv_slot_valid_(int i) const;
@@ -81,6 +90,22 @@ class MiotT3Pro : public Component {
   esp32_ble_server::BLECharacteristic *c19_{nullptr};
   esp32_ble_server::BLECharacteristic *c1a_{nullptr};
   esp32_ble_server::BLECharacteristic *c1b_{nullptr};
+  esp32_ble_server::BLECharacteristic *c13_{nullptr};
+  esp32_ble_server::BLECharacteristic *c14_{nullptr};
+  esp32_ble_server::BLECharacteristic *spec_rx_char_{nullptr};
+
+  uint16_t last_added_uuid16_{0};
+  uint16_t c10_cccd_handle_{0};
+  uint16_t c19_cccd_handle_{0};
+  uint16_t c1a_cccd_handle_{0};
+  uint16_t c1b_cccd_handle_{0};
+  bool c10_sub_{false};
+  bool c19_sub_{false};
+  bool c1a_sub_{false};
+  bool c1b_sub_{false};
+
+  esp32_ble_server::BLECharacteristic *pick_spec_char_() const;
+  bool is_char_subscribed_(const esp32_ble_server::BLECharacteristic *c) const;
 
   bool connected_{false};
   uint16_t conn_id_{0xFFFF};
@@ -95,9 +120,13 @@ class MiotT3Pro : public Component {
   uint32_t last_props_ms_{0};
   uint32_t login_ms_{0};
   uint8_t login_push_count_{0};
+  bool version_sent_{false};
   uint32_t last_status_ms_{0};
   uint32_t report_interval_ms_{15000};
   uint32_t adv_min_gap_ms_{15000};
+  uint32_t wake_started_ms_{0};
+  uint32_t wake_duration_ms_{120000};
+  bool wake_active_{false};
   bool was_bound_{false};
   bool was_logged_in_{false};
 };

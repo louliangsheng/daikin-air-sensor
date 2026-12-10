@@ -64,10 +64,9 @@ void CM1106Component::update() {
   // 改为：bit0 只做 DEBUG 记录，数据照常发布；其它状态位仍告警。
   if (status & 0x1) {
     ESP_LOGD(TAG, "Preheating flag set, reporting CO2=%u ppm", ppm);
-  } else if (status) {
-    ESP_LOGW(TAG, "Status: %02X", status);
   }
   if (status & ~0x1) {
+    ESP_LOGW(TAG, "Status: %02X", status);
     this->status_set_warning();
   } else {
     this->status_clear_warning();

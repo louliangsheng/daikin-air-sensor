@@ -13,6 +13,7 @@ void miot_crypto_set_ops(const miot_crypto_ops_t *ops) { s_ops = ops; }
 
 void miot_rc4(const uint8_t *key, size_t klen, const uint8_t *in, uint8_t *out, size_t len)
 {
+    if (!key || klen == 0) return;
     uint8_t S[256];
     int i, j;
     for (i = 0; i < 256; i++) S[i] = (uint8_t)i;
@@ -53,6 +54,7 @@ int miot_hkdf_sha256(const uint8_t *ikm, size_t ikm_len,
                      uint8_t *out, size_t out_len)
 {
     if (!s_ops || !s_ops->hmac_sha256) return -1;
+    if (info_len > 80 - 33 || out_len > 255u * 32u) return -2;
 
     uint8_t prk[32];
     static const uint8_t zeros[32] = {0};
