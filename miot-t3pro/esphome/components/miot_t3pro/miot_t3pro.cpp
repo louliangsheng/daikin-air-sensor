@@ -60,6 +60,8 @@ void MiotT3Pro::setup() {
   miot_prop_t *tbl = nullptr;
   size_t cnt = 0;
   t3pro_init(&this->dev_, &this->port_, &tbl, &cnt);
+  // 改由 MiotT3Pro::spec_get_ 动态响应 GET，避免传感器未就绪时返回静态假值或 0
+  miot_device_attach(&this->dev_, nullptr, 0, &MiotT3Pro::spec_get_, nullptr, this);
   ESP_LOGI(TAG, "MIoT spec table has %u entries (7.1001 / 7.1002 / 8.1029 / 4.1003)", (unsigned) cnt);
 
   miot_port_esp32_crypto_init();
@@ -304,7 +306,8 @@ void MiotT3Pro::loop() {
     if (this->was_bound_)
       this->adv_idx_ = this->adv_slot_valid_(0) ? 0 : 3;
     this->build_frame_(this->adv_idx_);
-    this->apply_adv_();
+    if (!this->connected_)
+      this->apply_adv_();
   }
 
   if (this->auth_.logged_in != 0 && !this->was_logged_in_) {
@@ -312,17 +315,22 @@ void MiotT3Pro::loop() {
     miot_device_set_session_keys(&this->dev_, miot_auth_session_keys(&this->auth_));
     this->login_ms_ = now;
     this->login_push_count_ = 0;
+    this->version_sent_ = false;
     ESP_LOGI(TAG, "MIoT spec session established (sub 10=%d 19=%d 1A=%d 1B=%d)",
              this->c10_sub_ ? 1 : 0, this->c19_sub_ ? 1 : 0,
              this->c1a_sub_ ? 1 : 0, this->c1b_sub_ ? 1 : 0);
-    miot_device_send_version_reply(&this->dev_, this->dev_.tid++);
   } else if (this->auth_.logged_in == 0) {
     this->was_logged_in_ = false;
+    this->version_sent_ = false;
   }
 
   if (this->auth_.logged_in != 0 && this->connected_) {
+    if (!this->version_sent_ && now - this->login_ms_ >= 150) {
+      this->version_sent_ = true;
+      miot_device_send_version_reply(&this->dev_, this->dev_.tid++);
+    }
     if (this->login_push_count_ < 3) {
-      uint32_t wait = this->login_push_count_ == 0 ? 200 : (this->login_push_count_ == 1 ? 800 : 2000);
+      uint32_t wait = this->login_push_count_ == 0 ? 400 : (this->login_push_count_ == 1 ? 1500 : 3000);
       if (now - this->login_ms_ >= wait) {
         this->push_all_props_(now);
         this->login_push_count_++;
@@ -493,12 +501,21 @@ void MiotT3Pro::gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t ga
       break;
     case ESP_GATTS_WRITE_EVT:
       if (param->write.conn_id == this->conn_id_) {
-        if (param->write.len == 2 && param->write.value != nullptr) {
+        if (param->write.len == 2 && param->write.value != nullptr && param->write.handle != 0) {
           const bool en = (param->write.value[0] & 0x03) != 0;
-          if (param->write.handle == this->c10_cccd_handle_) this->c10_sub_ = en;
-          else if (param->write.handle == this->c19_cccd_handle_) this->c19_sub_ = en;
-          else if (param->write.handle == this->c1a_cccd_handle_) this->c1a_sub_ = en;
-          else if (param->write.handle == this->c1b_cccd_handle_) this->c1b_sub_ = en;
+          if (param->write.handle == this->c10_cccd_handle_) {
+            this->c10_sub_ = en;
+            ESP_LOGI(TAG, "GATT subscribe uuid=0x0010 en=%d", en ? 1 : 0);
+          } else if (param->write.handle == this->c19_cccd_handle_) {
+            this->c19_sub_ = en;
+            ESP_LOGI(TAG, "GATT subscribe uuid=0x0019 en=%d", en ? 1 : 0);
+          } else if (param->write.handle == this->c1a_cccd_handle_) {
+            this->c1a_sub_ = en;
+            ESP_LOGI(TAG, "GATT subscribe uuid=0x001A en=%d", en ? 1 : 0);
+          } else if (param->write.handle == this->c1b_cccd_handle_) {
+            this->c1b_sub_ = en;
+            ESP_LOGI(TAG, "GATT subscribe uuid=0x001B en=%d", en ? 1 : 0);
+          }
         }
         ESP_LOGD(TAG, "GATT write conn=%u handle=0x%04X len=%u", this->conn_id_, param->write.handle,
                  param->write.len);
@@ -524,30 +541,54 @@ void MiotT3Pro::gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t ga
 // ---------------------------------------------------------------------------
 // 上报
 // ---------------------------------------------------------------------------
+bool MiotT3Pro::spec_get_(void *user, uint8_t siid, uint16_t piid, miot_spec_value_t *out) {
+  auto *self = static_cast<MiotT3Pro *>(user);
+  if (siid == 7 && piid == 1001 && !std::isnan(self->v_temp_)) {
+    out->type = MIOT_TYPE_FLOAT;
+    out->val.f = self->v_temp_;
+    return true;
+  }
+  if (siid == 7 && piid == 1002 && self->has_humidity_) {
+    out->type = MIOT_TYPE_U8;
+    out->val.u8 = self->v_hum_;
+    return true;
+  }
+  if (siid == 8 && piid == 1029 && self->has_co2_) {
+    out->type = MIOT_TYPE_U16;
+    out->val.u16 = self->v_co2_;
+    return true;
+  }
+  if (siid == 4 && piid == 1003) {
+    out->type = MIOT_TYPE_U8;
+    out->val.u8 = self->v_batt_;
+    return true;
+  }
+  return false;
+}
+
 void MiotT3Pro::push_all_props_(uint32_t now) {
   miot_spec_value_t pc[4]{};
-  const char *names[4]{};
   size_t cnt = 0;
   if (!std::isnan(this->v_temp_)) {
     pc[cnt].siid = 7;
     pc[cnt].piid = 1001;
     pc[cnt].type = MIOT_TYPE_FLOAT;
     pc[cnt].val.f = this->v_temp_;
-    names[cnt++] = "temp";
+    cnt++;
   }
   if (this->has_humidity_) {
     pc[cnt].siid = 7;
     pc[cnt].piid = 1002;
     pc[cnt].type = MIOT_TYPE_U8;
     pc[cnt].val.u8 = this->v_hum_;
-    names[cnt++] = "hum";
+    cnt++;
   }
   if (this->has_co2_) {
     pc[cnt].siid = 8;
     pc[cnt].piid = 1029;
     pc[cnt].type = MIOT_TYPE_U16;
     pc[cnt].val.u16 = this->v_co2_;
-    names[cnt++] = "co2";
+    cnt++;
   }
   // 电量在米家不重要：首次登录 3 次推送带上，之后 6h 一次，平时不发。
   bool want_batt = this->login_push_count_ < 3 || (now - this->batt_push_ms_ >= ADV_BATT_MS);
@@ -557,13 +598,13 @@ void MiotT3Pro::push_all_props_(uint32_t now) {
     pc[cnt].piid = 1003;
     pc[cnt].type = MIOT_TYPE_U8;
     pc[cnt].val.u8 = this->v_batt_;
-    names[cnt++] = "batt";
+    cnt++;
   }
-  // 4 个属性一条 notify 约 34B，超过 BLE 23B 上限会被截断，末尾的电量永远收不到。
-  for (size_t i = 0; i < cnt; i++) {
-    int rc = miot_device_send_props_changed(&this->dev_, &pc[i], 1);
-    ESP_LOGI(TAG, "MIoT spec report %u.%u=%s rc=%d", pc[i].siid, pc[i].piid, names[i], rc);
-  }
+  if (cnt == 0)
+    return;
+  // 合并为单次 ag2 事务（miot_ag2_send 自动按 18B 分片），避免多轮 START 同毫秒碰撞被 App 丢弃。
+  int rc = miot_device_send_props_changed(&this->dev_, pc, cnt);
+  ESP_LOGI(TAG, "MIoT spec report %u props rc=%d", (unsigned) cnt, rc);
 }
 
 int MiotT3Pro::notify_char_(esp32_ble_server::BLECharacteristic *c, const uint8_t *d,

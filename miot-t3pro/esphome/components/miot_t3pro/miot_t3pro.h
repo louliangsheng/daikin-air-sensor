@@ -62,6 +62,7 @@ class MiotT3Pro : public Component {
   static int notify_0019_(void *user, const uint8_t *d, size_t len);
   static void id_save_(void *user, const miot_auth_identity_t *id);
   static bool id_load_(void *user, miot_auth_identity_t *id);
+  static bool spec_get_(void *user, uint8_t siid, uint16_t piid, miot_spec_value_t *out);
 
   int pick_adv_slot_(uint32_t now);
   bool adv_slot_valid_(int i) const;
@@ -119,6 +120,7 @@ class MiotT3Pro : public Component {
   uint32_t last_props_ms_{0};
   uint32_t login_ms_{0};
   uint8_t login_push_count_{0};
+  bool version_sent_{false};
   uint32_t last_status_ms_{0};
   uint32_t report_interval_ms_{15000};
   uint32_t adv_min_gap_ms_{15000};
