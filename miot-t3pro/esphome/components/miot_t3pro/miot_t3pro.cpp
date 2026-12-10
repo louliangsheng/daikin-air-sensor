@@ -158,6 +158,8 @@ int MiotT3Pro::build_frame_(uint8_t slot) {
     this->frame_len_ = 0;
     return fl;
   }
+  if (this->wake_active_)
+    this->frame_[1] = 0x5B;  // 唤醒窗口：bit9 solicited=1，便于米家 App 蓝牙直连
   this->frame_len_ = (uint8_t) fl;
   ESP_LOGD(TAG, "Advertising frame slot=%u length=%u bytes fcnt=%lu", slot, this->frame_len_,
            (unsigned long) counter);
@@ -233,13 +235,23 @@ void MiotT3Pro::loop() {
     this->last_inbound_ms_ = now;
   }
 
+  if (this->wake_active_ && (now - this->wake_started_ms_ >= this->wake_duration_ms_)) {
+    this->wake_active_ = false;
+    ESP_LOGI(TAG, "Wake window closed, returning to normal advertising");
+    if (!this->connected_ && this->auth_.bound != 0) {
+      this->last_adv_ms_ = now;
+      if (this->build_frame_(this->adv_idx_) >= 0)
+        this->apply_adv_();
+    }
+  }
+
   if (this->last_status_ms_ == 0 || now - this->last_status_ms_ >= 10000) {
     this->last_status_ms_ = now;
     ESP_LOGI(TAG,
-             "Status bound=%d login=%d conn=%d next_fcnt=%lu fc=%02X%02X "
+             "Status bound=%d login=%d conn=%d wake=%d next_fcnt=%lu fc=%02X%02X "
              "mac=%02X:%02X:%02X:%02X:%02X:%02X",
-             this->auth_.bound, this->auth_.logged_in, this->connected_, (unsigned long) this->next_fcnt_,
-             this->frame_[0],
+             this->auth_.bound, this->auth_.logged_in, this->connected_, this->wake_active_ ? 1 : 0,
+             (unsigned long) this->next_fcnt_, this->frame_[0],
              this->frame_[1], this->mac_air_[0], this->mac_air_[1], this->mac_air_[2],
              this->mac_air_[3], this->mac_air_[4], this->mac_air_[5]);
   }
@@ -512,10 +524,27 @@ void MiotT3Pro::set_co2(float v) {
 }
 
 // ---------------------------------------------------------------------------
-// 重新配对 / 持久化
+// 唤醒直连 / 重新配对 / 持久化
 // ---------------------------------------------------------------------------
+void MiotT3Pro::trigger_wake(uint32_t duration_ms) {
+  if (duration_ms < 5000)
+    duration_ms = 5000;
+  const uint32_t now = millis();
+  this->wake_active_ = true;
+  this->wake_started_ms_ = now;
+  this->wake_duration_ms_ = duration_ms;
+  ESP_LOGI(TAG, "BLE wake window opened for %lu s (solicited advertising)",
+           (unsigned long) (duration_ms / 1000));
+  if (!this->connected_) {
+    this->last_adv_ms_ = now;
+    if (this->build_frame_(this->adv_idx_) >= 0)
+      this->apply_adv_();
+  }
+}
+
 void MiotT3Pro::unbind_live() {
   ESP_LOGW(TAG, "Re-pair requested, clearing binding and resuming discovery");
+  this->wake_active_ = false;
   nvs_handle_t h;
   esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
   if (err == ESP_OK) {

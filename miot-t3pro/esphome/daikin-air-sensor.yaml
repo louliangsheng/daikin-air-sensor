@@ -428,14 +428,30 @@ binary_sensor:
     id: RESET
     internal: true
     filters:
-      - delayed_on: 7s
-    on_press:
+      - delayed_on_off: 20ms
+    on_click:
+      min_length: 40ms
+      max_length: 3000ms
       then:
         - lambda: |-
-            id(miot)->unbind_live();
+            id(miot)->trigger_wake();
+    on_multi_click:
+      - timing:
+          - ON for at least 7s
+        then:
+          - lambda: |-
+              id(miot)->unbind_live();
 
 # ---------------- 按钮 ----------------
 button:
+  - platform: template
+    name: "Mi Home BLE Wake"
+    id: miot_wake
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          id(miot)->trigger_wake();
+
   - platform: template
     name: "Mi Home Re-pair"
     id: miot_repair

@@ -38,6 +38,7 @@ class MiotT3Pro : public Component {
   void set_temperature(float v);
   void set_humidity(float v);
   void set_co2(float v);
+  void trigger_wake(uint32_t duration_ms = 120000);
   void unbind_live();
 
  protected:
@@ -98,6 +99,9 @@ class MiotT3Pro : public Component {
   uint32_t last_status_ms_{0};
   uint32_t report_interval_ms_{15000};
   uint32_t adv_min_gap_ms_{15000};
+  uint32_t wake_started_ms_{0};
+  uint32_t wake_duration_ms_{120000};
+  bool wake_active_{false};
   bool was_bound_{false};
   bool was_logged_in_{false};
 };
