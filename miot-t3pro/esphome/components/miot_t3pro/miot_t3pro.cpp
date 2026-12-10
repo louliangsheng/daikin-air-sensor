@@ -28,7 +28,7 @@ static const char *const MIOT_NAME = "MJWSD07MMC";
 static const char *const NVS_NS = "t3pro";
 static const char *const NVS_FCNT_LIMIT = "fcnt_limit";
 static constexpr uint32_t FCNT_BLOCK_SIZE = 256;
-static constexpr uint32_t IDLE_CLOSE_MS = 15000;
+static constexpr uint32_t IDLE_CLOSE_MS = 30000;
 static constexpr uint32_t AUTH_IDLE_CLOSE_MS = 60000;
 static constexpr uint32_t ADV_BATT_MS = 21600000;       // 6 h
 
@@ -104,6 +104,48 @@ void MiotT3Pro::set_characteristics(esp32_ble_server::BLECharacteristic *c10,
   this->c1b_ = c1b;
   ESP_LOGI(TAG, "GATT characteristics %p %p %p %p", (void *) c10, (void *) c19, (void *) c1a,
            (void *) c1b);
+}
+
+void MiotT3Pro::set_info_characteristics(esp32_ble_server::BLECharacteristic *c02,
+                                         esp32_ble_server::BLECharacteristic *c04,
+                                         esp32_ble_server::BLECharacteristic *c13,
+                                         esp32_ble_server::BLECharacteristic *c14,
+                                         esp32_ble_server::BLECharacteristic *c16,
+                                         esp32_ble_server::BLECharacteristic *c17,
+                                         esp32_ble_server::BLECharacteristic *c18) {
+  this->c13_ = c13;
+  this->c14_ = c14;
+  if (c02 != nullptr) {
+    const uint8_t pid_le[2] = {static_cast<uint8_t>(MIOT_PID & 0xFF), static_cast<uint8_t>(MIOT_PID >> 8)};
+    c02->set_value(pid_le, sizeof(pid_le));
+  }
+  if (c04 != nullptr) {
+    c04->set_value("9.9.9_9999");
+  }
+  if (c13 != nullptr) {
+    c13->on_read([this](uint16_t) {
+      size_t n = sizeof(this->auth_.id.did);
+      while (n > 0 && this->auth_.id.did[n - 1] == 0x00)
+        n--;
+      if (n > 0) {
+        this->c13_->set_value(this->auth_.id.did, n);
+      } else {
+        static const uint8_t zero20[20] = {0};
+        this->c13_->set_value(zero20, sizeof(zero20));
+      }
+      ESP_LOGD(TAG, "GATT read 0013 did_len=%u", (unsigned) n);
+    });
+  }
+  if (c14 != nullptr) {
+    c14->on_read([this](uint16_t) {
+      this->c14_->set_value(this->auth_.id.bind_key, sizeof(this->auth_.id.bind_key));
+      ESP_LOGD(TAG, "GATT read 0014 beacon_key");
+    });
+  }
+  const uint8_t zero = 0;
+  if (c16 != nullptr) c16->set_value(&zero, 1);
+  if (c17 != nullptr) c17->set_value(&zero, 1);
+  if (c18 != nullptr) c18->set_value(&zero, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -270,14 +312,17 @@ void MiotT3Pro::loop() {
     miot_device_set_session_keys(&this->dev_, miot_auth_session_keys(&this->auth_));
     this->login_ms_ = now;
     this->login_push_count_ = 0;
-    ESP_LOGI(TAG, "MIoT spec session established");
+    ESP_LOGI(TAG, "MIoT spec session established (sub 10=%d 19=%d 1A=%d 1B=%d)",
+             this->c10_sub_ ? 1 : 0, this->c19_sub_ ? 1 : 0,
+             this->c1a_sub_ ? 1 : 0, this->c1b_sub_ ? 1 : 0);
+    miot_device_send_version_reply(&this->dev_, this->dev_.tid++);
   } else if (this->auth_.logged_in == 0) {
     this->was_logged_in_ = false;
   }
 
   if (this->auth_.logged_in != 0 && this->connected_) {
     if (this->login_push_count_ < 3) {
-      uint32_t wait = this->login_push_count_ == 0 ? 0 : (this->login_push_count_ == 1 ? 300 : 700);
+      uint32_t wait = this->login_push_count_ == 0 ? 200 : (this->login_push_count_ == 1 ? 800 : 2000);
       if (now - this->login_ms_ >= wait) {
         this->push_all_props_(now);
         this->login_push_count_++;
@@ -335,18 +380,41 @@ void MiotT3Pro::on_gatt_write(uint16_t chr, const std::vector<uint8_t> &data) {
            data[1] == 0 && data[2] == 0 && data[3] == 0)
     ESP_LOGI(TAG, "Binding confirmation (0x13) written to 0x0010, state=%d", this->auth_.state);
   switch (chr) {
+    case 0x0013:
+      if (data.size() >= 4 && data.size() <= sizeof(this->auth_.id.did))
+        miot_auth_set_did(&this->auth_, data.data(), data.size());
+      break;
     case 0x0010:
-      if (auth_cmd)
+      if (auth_cmd) {
         miot_auth_on_0010(&this->auth_, data.data(), data.size());
-      else
+      } else {
+        this->spec_rx_char_ = this->c10_;
         miot_device_on_rx(&this->dev_, data.data(), data.size());
+      }
       break;
     case 0x0019:
-      miot_auth_on_0019(&this->auth_, data.data(), data.size());
+      if (!this->auth_.logged_in) {
+        miot_auth_on_0019(&this->auth_, data.data(), data.size());
+      } else {
+        this->spec_rx_char_ = this->c19_;
+        miot_device_on_rx(&this->dev_, data.data(), data.size());
+      }
       break;
     case 0x001A:
+      if (!this->auth_.logged_in) {
+        miot_auth_on_0019(&this->auth_, data.data(), data.size());
+      } else {
+        this->spec_rx_char_ = this->c1a_;
+        miot_device_on_rx(&this->dev_, data.data(), data.size());
+      }
+      break;
     case 0x001B:
-      miot_device_on_rx(&this->dev_, data.data(), data.size());
+      if (!this->auth_.logged_in) {
+        miot_auth_on_0019(&this->auth_, data.data(), data.size());
+      } else {
+        this->spec_rx_char_ = this->c1b_;
+        miot_device_on_rx(&this->dev_, data.data(), data.size());
+      }
       break;
     default:
       break;
@@ -358,6 +426,11 @@ void MiotT3Pro::on_connect(uint16_t conn_id) {
   this->connected_ = true;
   this->conn_id_ = conn_id;
   this->att_mtu_ = 23;
+  this->spec_rx_char_ = nullptr;
+  this->c10_sub_ = false;
+  this->c19_sub_ = false;
+  this->c1a_sub_ = false;
+  this->c1b_sub_ = false;
   this->last_inbound_ms_ = millis();
 }
 
@@ -367,6 +440,11 @@ void MiotT3Pro::on_disconnect(uint16_t conn_id) {
   miot_device_session_reset(&this->dev_);
   this->connected_ = false;
   this->conn_id_ = 0xFFFF;
+  this->spec_rx_char_ = nullptr;
+  this->c10_sub_ = false;
+  this->c19_sub_ = false;
+  this->c1a_sub_ = false;
+  this->c1b_sub_ = false;
   this->was_logged_in_ = false;
   this->build_frame_(this->adv_idx_);
   this->apply_adv_();
@@ -387,6 +465,14 @@ void MiotT3Pro::gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t ga
       }
       break;
     }
+    case ESP_GATTS_ADD_CHAR_EVT:
+      if (param->add_char.status == ESP_GATT_OK &&
+          param->add_char.char_uuid.len == ESP_UUID_LEN_16) {
+        this->last_added_uuid16_ = param->add_char.char_uuid.uuid.uuid16;
+      } else {
+        this->last_added_uuid16_ = 0;
+      }
+      break;
     case ESP_GATTS_MTU_EVT:
       if (param->mtu.conn_id == this->conn_id_) {
         this->att_mtu_ = param->mtu.mtu;
@@ -396,13 +482,27 @@ void MiotT3Pro::gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t ga
     case ESP_GATTS_ADD_CHAR_DESCR_EVT:
       if (param->add_char_descr.status == ESP_GATT_OK &&
           param->add_char_descr.descr_uuid.len == ESP_UUID_LEN_16 &&
-          param->add_char_descr.descr_uuid.uuid.uuid16 == ESP_GATT_UUID_CHAR_CLIENT_CONFIG)
-        ESP_LOGD(TAG, "GATT CCCD handle=0x%04X", param->add_char_descr.attr_handle);
+          param->add_char_descr.descr_uuid.uuid.uuid16 == ESP_GATT_UUID_CHAR_CLIENT_CONFIG) {
+        const uint16_t h = param->add_char_descr.attr_handle;
+        if (this->last_added_uuid16_ == 0x0010) this->c10_cccd_handle_ = h;
+        else if (this->last_added_uuid16_ == 0x0019) this->c19_cccd_handle_ = h;
+        else if (this->last_added_uuid16_ == 0x001A) this->c1a_cccd_handle_ = h;
+        else if (this->last_added_uuid16_ == 0x001B) this->c1b_cccd_handle_ = h;
+        ESP_LOGD(TAG, "GATT CCCD uuid=0x%04X handle=0x%04X", this->last_added_uuid16_, h);
+      }
       break;
     case ESP_GATTS_WRITE_EVT:
-      if (param->write.conn_id == this->conn_id_)
+      if (param->write.conn_id == this->conn_id_) {
+        if (param->write.len == 2 && param->write.value != nullptr) {
+          const bool en = (param->write.value[0] & 0x03) != 0;
+          if (param->write.handle == this->c10_cccd_handle_) this->c10_sub_ = en;
+          else if (param->write.handle == this->c19_cccd_handle_) this->c19_sub_ = en;
+          else if (param->write.handle == this->c1a_cccd_handle_) this->c1a_sub_ = en;
+          else if (param->write.handle == this->c1b_cccd_handle_) this->c1b_sub_ = en;
+        }
         ESP_LOGD(TAG, "GATT write conn=%u handle=0x%04X len=%u", this->conn_id_, param->write.handle,
                  param->write.len);
+      }
       break;
     case ESP_GATTS_CONGEST_EVT:
       ESP_LOGW(TAG, "GATT congestion conn=%u active=%d", param->congest.conn_id, param->congest.congested);
@@ -482,9 +582,27 @@ int MiotT3Pro::notify_char_(esp32_ble_server::BLECharacteristic *c, const uint8_
   return 0;
 }
 
+bool MiotT3Pro::is_char_subscribed_(const esp32_ble_server::BLECharacteristic *c) const {
+  if (c == this->c10_) return this->c10_sub_;
+  if (c == this->c19_) return this->c19_sub_;
+  if (c == this->c1a_) return this->c1a_sub_;
+  if (c == this->c1b_) return this->c1b_sub_;
+  return false;
+}
+
+esp32_ble_server::BLECharacteristic *MiotT3Pro::pick_spec_char_() const {
+  if (this->spec_rx_char_ != nullptr && this->is_char_subscribed_(this->spec_rx_char_))
+    return this->spec_rx_char_;
+  if (this->c1a_ != nullptr && this->c1a_sub_)
+    return this->c1a_;
+  if (this->c10_ != nullptr && this->c10_sub_)
+    return this->c10_;
+  return this->c1a_ != nullptr ? this->c1a_ : this->c10_;
+}
+
 int MiotT3Pro::notify_spec_(void *user, const uint8_t *d, size_t len) {
   auto *self = static_cast<MiotT3Pro *>(user);
-  return self->notify_char_(self->c10_, d, len);
+  return self->notify_char_(self->pick_spec_char_(), d, len);
 }
 int MiotT3Pro::notify_0010_(void *user, const uint8_t *d, size_t len) {
   auto *self = static_cast<MiotT3Pro *>(user);

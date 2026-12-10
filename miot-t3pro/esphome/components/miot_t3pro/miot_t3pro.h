@@ -29,6 +29,13 @@ class MiotT3Pro : public Component {
                            esp32_ble_server::BLECharacteristic *c19,
                            esp32_ble_server::BLECharacteristic *c1a,
                            esp32_ble_server::BLECharacteristic *c1b);
+  void set_info_characteristics(esp32_ble_server::BLECharacteristic *c02,
+                                esp32_ble_server::BLECharacteristic *c04,
+                                esp32_ble_server::BLECharacteristic *c13,
+                                esp32_ble_server::BLECharacteristic *c14,
+                                esp32_ble_server::BLECharacteristic *c16,
+                                esp32_ble_server::BLECharacteristic *c17,
+                                esp32_ble_server::BLECharacteristic *c18);
   void on_connect(uint16_t conn_id);
   void on_disconnect(uint16_t conn_id);
   void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
@@ -82,6 +89,22 @@ class MiotT3Pro : public Component {
   esp32_ble_server::BLECharacteristic *c19_{nullptr};
   esp32_ble_server::BLECharacteristic *c1a_{nullptr};
   esp32_ble_server::BLECharacteristic *c1b_{nullptr};
+  esp32_ble_server::BLECharacteristic *c13_{nullptr};
+  esp32_ble_server::BLECharacteristic *c14_{nullptr};
+  esp32_ble_server::BLECharacteristic *spec_rx_char_{nullptr};
+
+  uint16_t last_added_uuid16_{0};
+  uint16_t c10_cccd_handle_{0};
+  uint16_t c19_cccd_handle_{0};
+  uint16_t c1a_cccd_handle_{0};
+  uint16_t c1b_cccd_handle_{0};
+  bool c10_sub_{false};
+  bool c19_sub_{false};
+  bool c1a_sub_{false};
+  bool c1b_sub_{false};
+
+  esp32_ble_server::BLECharacteristic *pick_spec_char_() const;
+  bool is_char_subscribed_(const esp32_ble_server::BLECharacteristic *c) const;
 
   bool connected_{false};
   uint16_t conn_id_{0xFFFF};

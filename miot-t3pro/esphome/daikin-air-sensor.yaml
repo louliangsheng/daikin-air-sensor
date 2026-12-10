@@ -32,6 +32,8 @@ esphome:
       then:
         - lambda: |-
             id(miot)->set_characteristics(id(chr0010), id(chr0019), id(chr001a), id(chr001b));
+            id(miot)->set_info_characteristics(id(chr0002), id(chr0004), id(chr0013),
+                                               id(chr0014), id(chr0016), id(chr0017), id(chr0018));
 
 # ---------------- BLE / 米家 (miot_t3pro) ----------------
 external_components:
@@ -55,10 +57,21 @@ esp32_ble_server:
     - lambda: |-
         ::miot->on_disconnect(id);
   services:
-    # Use the same 16-bit ATT UUIDs as the upstream firmware.
+    # Match real 3 Pro 12-characteristic 0xFE95 GATT layout for Mi Home direct connect.
     - uuid: "FE95"
       advertise: true
       characteristics:
+        - uuid: "0001"
+          id: chr0001
+          write: true
+          write_no_response: true
+          notify: true
+        - uuid: "0002"
+          id: chr0002
+          read: true
+        - uuid: "0004"
+          id: chr0004
+          read: true
         - uuid: "0010"
           id: chr0010
           write: true
@@ -67,6 +80,35 @@ esp32_ble_server:
           on_write:
             - lambda: |-
                 ::miot->on_gatt_write(0x0010, x);
+        - uuid: "0013"
+          id: chr0013
+          read: true
+          write: true
+          write_no_response: true
+          on_write:
+            - lambda: |-
+                ::miot->on_gatt_write(0x0013, x);
+        - uuid: "0014"
+          id: chr0014
+          read: true
+        - uuid: "0016"
+          id: chr0016
+          read: true
+          write: true
+          write_no_response: true
+          notify: true
+        - uuid: "0017"
+          id: chr0017
+          read: true
+          write: true
+          write_no_response: true
+          notify: true
+        - uuid: "0018"
+          id: chr0018
+          read: true
+          write: true
+          write_no_response: true
+          notify: true
         - uuid: "0019"
           id: chr0019
           write: true
@@ -87,6 +129,7 @@ esp32_ble_server:
           id: chr001b
           write: true
           write_no_response: true
+          notify: true
           on_write:
             - lambda: |-
                 ::miot->on_gatt_write(0x001B, x);
