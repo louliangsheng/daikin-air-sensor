@@ -276,6 +276,13 @@ switch:
     id: indicator
     optimistic: true
 
+  - platform: template
+    name: "${friendly} CO2 Auto Zero Calibration"
+    entity_category: config
+    restore_mode: RESTORE_DEFAULT_OFF
+    id: co2_auto_calibration
+    optimistic: true
+
   - platform: gpio
     pin: 4
     id: co2led
@@ -455,12 +462,12 @@ binary_sensor:
       then:
         - switch.turn_off: tvocch2oled
 
-  # CO2 持续 400ppm 并保持 5 分钟会自动校准
+  # 仅在显式开启自动校准开关且 CO2 持续 400ppm 满 5 分钟时触发零点校准，防止异常钳位误校准
   - platform: template
     internal: true
     id: co2_calibration
     lambda: |-
-      return id(co2sensor).state == 400;
+      return id(co2_auto_calibration).state && id(co2sensor).state == 400;
     filters:
       - delayed_on: 5min
     on_press:

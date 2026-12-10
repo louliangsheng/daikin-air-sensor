@@ -86,7 +86,8 @@ static int16_t  v_temp = 256;           /* 0.1℃   */
 static uint8_t  v_hum  = 58;            /* %      */
 static uint16_t v_co2  = 480;           /* ppm    */
 static uint8_t  v_batt = 90;            /* %      —— 板子无电池检测，固定值 */
-static uint32_t s_wake_until;           /* 按键唤醒窗口截止（ms） */
+static volatile uint32_t s_wake_until;  /* 按键唤醒窗口截止（ms） */
+static volatile bool     s_wake_dirty;  /* 按键触发后由主循环刷新广播 */
 static uint32_t s_last_sensor;          /* 上次传感器轮询时刻 */
 
 #define SENSOR_POLL_MS  10000           /* 与原 ESPHome cm1106 update_interval 一致 */
@@ -412,6 +413,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_SUBSCRIBE:
+        gatt_miot_on_subscribe(event->subscribe.attr_handle, event->subscribe.cur_notify);
         ESP_LOGI(TAG, "subscribe attr=%u notify=%d",
                  event->subscribe.attr_handle, event->subscribe.cur_notify);
         return 0;
@@ -502,10 +504,9 @@ static void btn_task(void *arg)
             }
             if (ms >= 60) {
                 s_wake_until = now_ms() + WAKE_WINDOW_MS;
+                s_wake_dirty = true;
                 ESP_LOGW(TAG, "SW1 press %dms -> wake window %ds (solicited adv + fast)",
                          ms, WAKE_WINDOW_MS / 1000);
-                build_frame(s_idx);
-                adv_refresh();
             }
         }
         vTaskDelay(pdMS_TO_TICKS(30));
@@ -599,6 +600,9 @@ void app_main(void)
     nimble_port_freertos_init(host_task);
 
     uint32_t last_adv = 0;
+    uint32_t login_ms = 0;
+    bool version_sent = false;
+    int login_push_count = 0;
 
     for (;;) {
         uint32_t t = now_ms();
@@ -607,14 +611,27 @@ void app_main(void)
         /* 登录成功：把会话密钥塞给设备层，spec 通道才能收发 */
         if (s_auth.logged_in && !s_logged_in) {
             s_logged_in = 1;
+            login_ms = t;
+            version_sent = false;
+            login_push_count = 0;
             miot_device_set_session_keys(&s_dev, miot_auth_session_keys(&s_auth));
             ESP_LOGI(TAG, "*** session established: spec channel ready ***");
+        } else if (!s_auth.logged_in) {
+            s_logged_in = 0;
+            version_sent = false;
+            login_push_count = 0;
         }
 
         if (s_auth.bound != s_was_bound) {
             s_was_bound = s_auth.bound;
             ESP_LOGI(TAG, "*** bind state -> %d (did stored, adv switches to registered) ***",
                      s_was_bound);
+            build_frame(s_idx);
+            adv_refresh();
+        }
+
+        if (s_wake_dirty) {
+            s_wake_dirty = false;
             build_frame(s_idx);
             adv_refresh();
         }
@@ -651,11 +668,24 @@ void app_main(void)
                              s_idx + 1, k_names[s_idx], s_flen, (unsigned long)s_fcnt);
                 }
             }
-        } else if (s_logged_in && t - s_last_spec >= 5000) {
-            s_last_spec = t;
-            spec_report();
-            ESP_LOGI(TAG, "spec pushed (%.1fC / %u%% / %uppm / batt %u%%)",
-                     (double)v_temp / 10.0, v_hum, v_co2, v_batt);
+        } else if (s_logged_in) {
+            if (!version_sent && t - login_ms >= 150) {
+                version_sent = true;
+                miot_device_send_version_reply(&s_dev, s_dev.tid++);
+            }
+            if (login_push_count < 3) {
+                uint32_t wait = login_push_count == 0 ? 400 : (login_push_count == 1 ? 1500 : 3000);
+                if (t - login_ms >= wait) {
+                    spec_report();
+                    s_last_spec = t;
+                    login_push_count++;
+                }
+            } else if (t - s_last_spec >= 5000) {
+                s_last_spec = t;
+                spec_report();
+                ESP_LOGI(TAG, "spec pushed (%.1fC / %u%% / %uppm / batt %u%%)",
+                         (double)v_temp / 10.0, v_hum, v_co2, v_batt);
+            }
         }
 
         vTaskDelay(pdMS_TO_TICKS(50));
