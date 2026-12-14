@@ -1,0 +1,102 @@
+packages:
+  base: !include daikin-air-sensor.yaml
+
+esphome:
+  project:
+    version: "T3PRO-v19.1-co2pwm-r2"
+
+esp32:
+  framework:
+    sdkconfig_options:
+      # Let ESPHome calculate the socket count for this build.
+      CONFIG_LWIP_MAX_SOCKETS: !remove
+      CONFIG_LWIP_SNTP_MAX_SERVERS: "3"
+
+# Free all four pins and remove the old per-sensor LED controls.
+status_led: !remove
+
+switch:
+  - id: !extend indicator
+    name: "${friendly} CO2 LED Indicator"
+    restore_mode: RESTORE_DEFAULT_ON
+  - id: !remove co2led
+  - id: !remove tvocch2oled
+  - id: !remove pm25led
+
+binary_sensor:
+  - id: !remove co2lambda
+  - id: !remove pm25lambda
+  - id: !remove tvocch2olambda
+
+number:
+  - id: !remove co2threshold
+  - id: !remove pm25threshold
+  - id: !remove tvocthreshold
+  - platform: template
+    name: "${friendly} LED Brightness"
+    id: led_brightness
+    entity_category: config
+    mode: slider
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    initial_value: 30
+    optimistic: true
+    restore_value: true
+
+time:
+  - platform: sntp
+    id: local_clock
+    timezone: Asia/Shanghai
+    servers:
+      - ntp.aliyun.com
+      - ntp.tencent.com
+      - cn.pool.ntp.org
+
+output:
+  - platform: ledc
+    pin: 25
+    id: wifiled
+    frequency: 2000 Hz
+  - platform: ledc
+    pin: 4
+    id: co2led
+    frequency: 2000 Hz
+  - platform: ledc
+    pin: 32
+    id: tvocch2oled
+    frequency: 2000 Hz
+  - platform: ledc
+    pin: 33
+    id: pm25led
+    frequency: 2000 Hz
+
+interval:
+  - interval: 25ms
+    then:
+      - lambda: |-
+          const auto local = id(local_clock).now();
+          const bool night = local.is_valid() && (local.hour >= 23 || local.hour < 9);
+          const float percent = id(led_brightness).state;
+          const float limit = id(indicator).state && std::isfinite(percent)
+              ? std::min(percent, night ? 5.0f : 100.0f) / 100.0f : 0.0f;
+          const float ppm = id(co2sensor).state;
+          constexpr float edges[] = {500, 800, 1000, 1500, 2000};
+          esphome::output::FloatOutput *leds[] = {id(wifiled), id(co2led), id(tvocch2oled), id(pm25led)};
+          static float start[4]{}, goal[4]{}, level[4]{};
+          static uint32_t changed[4]{};
+          const uint32_t now_ms = millis();
+          for (int i = 0; i < 4; ++i) {
+            const float fraction = (ppm - edges[i]) / (edges[i + 1] - edges[i]);
+            const float next = std::isfinite(ppm) ? limit * std::clamp(fraction, 0.0f, 1.0f) : 0.0f;
+            if (next != goal[i]) {
+              start[i] = level[i];
+              goal[i] = next;
+              changed[i] = now_ms;
+            }
+            if (level[i] == goal[i]) continue;
+            const uint32_t elapsed = now_ms - changed[i];
+            level[i] = elapsed >= 2000 ? goal[i] : start[i] + (goal[i] - start[i]) * (elapsed / 2000.0f);
+            leds[i]->set_level(level[i]);
+          }
