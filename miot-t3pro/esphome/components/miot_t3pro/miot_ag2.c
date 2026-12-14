@@ -38,6 +38,7 @@ void miot_ag2_rx(miot_ag2_t *a, const uint8_t *d, size_t len)
             return;
         }
         if (type == 2 && len >= 4) {                 /* SINGLE：整帧一次到达 */
+            if (len - 4 > sizeof(a->rx)) return;
             a->rx_expect = 1;
             a->rx_got = 1;
             a->rx_len = len - 4;

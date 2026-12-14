@@ -53,7 +53,12 @@ extern "C" {
 #define MB_OBJ_DOOR           0x1019  /* 1B：0=开 1=关 2=超时未关 3=复位（MCCGQ02HL） */
 #define MB_OBJ_TEMP_F32       0x4C01  /* 4B：float32 ℃（MJWSD06MMC，miot 2.1001，mi=19457） */
 #define MB_OBJ_HUM_U8         0x4C02  /* 1B：uint8 %（MJWSD06MMC，miot 2.1002，mi=19458） */
-#define MB_OBJ_BATT_U8_48     0x4803  /* 1B：电量 %（MJWSD06MMC，miot 3.1003，mi=18435） */
+#define MB_OBJ_BATT_U8_48     0x4803  /* 1B：电量 %（3 mini 旧代对象，3.1003） */
+/* 3 Pro 新系列对象号是线性编码：0x5000 + (siid-4)*0x400 + (piid-1000)。
+ * 已是实测锚点：7.1001→0x5C01、7.1002→0x5C02、8.1029→0x601D。
+ * 电量 4.1003 因此是 0x5003，而不是上一代的 0x4803：
+ * 老号发过去云端按 PID 查不到 3.1003，整帧被丢，页面电量恒为空。 */
+#define MB_OBJ_BATT_U8_50     0x5003  /* 1B：电量 %（MJWSD07MMC，miot 4.1003） */
 /* ★温湿度计 3 Pro（MJWSD07MMC / PID 0x9AB9）用的是**新系列对象号**，
  * 不是 3 mini 的 0x4C01/0x4C02。2026-11-13 现场实证：
  * 发 0x4C01/0x4C02 时页面温湿度恒为 "--"；改成 0x5C01/0x5C02 后

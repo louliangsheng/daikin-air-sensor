@@ -183,12 +183,12 @@ static void fill_value(miot_spec_value_t *v, uint8_t siid, uint16_t piid,
     switch (type) {
     case MIOT_TYPE_BOOL:
     case MIOT_TYPE_U8:
-    case MIOT_TYPE_I8:    v->val.u8 = *(const uint8_t *)src; break;
+    case MIOT_TYPE_I8:    memcpy(&v->val.u8, src, sizeof(v->val.u8)); break;
     case MIOT_TYPE_U16:
-    case MIOT_TYPE_I16:   v->val.u16 = *(const uint16_t *)src; break;
+    case MIOT_TYPE_I16:   memcpy(&v->val.u16, src, sizeof(v->val.u16)); break;
     case MIOT_TYPE_U32:
-    case MIOT_TYPE_I32:   v->val.u32 = *(const uint32_t *)src; break;
-    case MIOT_TYPE_FLOAT: v->val.f = *(const float *)src; break;
+    case MIOT_TYPE_I32:   memcpy(&v->val.u32, src, sizeof(v->val.u32)); break;
+    case MIOT_TYPE_FLOAT: memcpy(&v->val.f, src, sizeof(v->val.f)); break;
     default: break;
     }
 }
@@ -206,14 +206,27 @@ static void handle_get(miot_device_t *d, const miot_spec_packet_t *pkt)
 
         miot_prop_t *mp = miot_props_find(d->props, d->prop_cnt, siid, piid);
         if (mp) {
-            /* 从本地存储读出再按声明类型编码。★按 size 精确读：
-             * size=2(u16) 若按 int32 读会把相邻变量的字节一起读进来
-             * （磁吸灯实测：GET 回包高位错乱）。 */
-            int32_t iv;
-            if (mp->size == 1)      iv = (int32_t)(*(uint8_t *)mp->ptr);
-            else if (mp->size == 2) iv = (int32_t)(*(uint16_t *)mp->ptr);
-            else                    iv = *(int32_t *)mp->ptr;
-            fill_value(&vals[i], siid, piid, mp->type, 0, &iv);
+            /* 从本地存储读出再按声明类型编码。★按 size 精确读，并用 memcpy
+             * 避免 float/int32 严格别名 UB 与 size=2 越界读相邻变量。 */
+            if (mp->type == MIOT_TYPE_FLOAT && mp->size == 4) {
+                float fv = 0.0f;
+                memcpy(&fv, mp->ptr, sizeof(fv));
+                fill_value(&vals[i], siid, piid, mp->type, 0, &fv);
+            } else {
+                uint32_t raw = 0;
+                if (mp->size == 1) {
+                    uint8_t u8 = 0;
+                    memcpy(&u8, mp->ptr, sizeof(u8));
+                    raw = u8;
+                } else if (mp->size == 2) {
+                    uint16_t u16 = 0;
+                    memcpy(&u16, mp->ptr, sizeof(u16));
+                    raw = u16;
+                } else {
+                    memcpy(&raw, mp->ptr, sizeof(raw));
+                }
+                fill_value(&vals[i], siid, piid, mp->type, 0, &raw);
+            }
             continue;
         }
         if (d->on_get && d->on_get(d->user, siid, piid, &vals[i])) {
@@ -274,7 +287,7 @@ static void handle_set(miot_device_t *d, const miot_spec_packet_t *pkt)
         res[i].piid = in->piid;
         res[i].result = result;
     }
-    uint8_t pt[64];
+    uint8_t pt[6 + MIOT_SPEC_MAX_ARGS * 5];
     int n = miot_spec_build_set_reply(pkt->tid, res, pkt->argc, pt, sizeof(pt));
     if (n > 0) spec_reply(d, pt, (size_t)n);
 }

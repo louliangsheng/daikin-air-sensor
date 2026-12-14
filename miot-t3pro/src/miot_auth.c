@@ -213,10 +213,11 @@ static void register_on_encrypted_did(miot_auth_t *a, const uint8_t *d, size_t l
 {
     static const uint8_t iv12[12] = { 0x10,0x11,0x12,0x13,0x14,0x15,
                                       0x16,0x17,0x18,0x19,0x1a,0x1b };
-    uint8_t out[128];
+    uint8_t out[128] = { 0 };
     for (int off = 0; off <= 4; off += 2) {
         if ((size_t)off + 5 > len) break;
         size_t clen = len - (size_t)off;
+        if (clen - 4 > sizeof(out)) continue;
         if (miot_ccm_decrypt(a->id.dev_key, iv12, (const uint8_t *)"devID", 5,
                              d + off, clen - 4, out) == 0) {
             memcpy(a->id.did, out, 20);
@@ -225,7 +226,7 @@ static void register_on_encrypted_did(miot_auth_t *a, const uint8_t *d, size_t l
             /* 云端已下发 did = 设备身份有效。★必须当场置 bound：
              * 否则本次上电一直是 bound=0，广播继续发未绑定心跳帧（无属性），
              * App/网关照收不到任何读数，要等重启从 NVS 重新 load 才恢复。 */
-            a->bound = a->ecdh_ok ? 1 : 0;
+            if (a->ecdh_ok) a->bound = 1;
             if (a->port.save) a->port.save(a->port.user, &a->id);
             alog(a, "REGISTER: did stored (utc=%u) bound=%d",
                  (unsigned)a->id.utc, a->bound);
@@ -260,14 +261,14 @@ static void ra_on_data(miot_auth_t *a, const uint8_t *d, size_t len)
         return;
     }
     if ((a->state == MIOT_AUTH_ST_REG_CERT || a->state == MIOT_AUTH_ST_REG_ENCDATA) &&
-        (len == 24 || len == 163)) {
-        register_on_cert(a, len);                    /* 24B 旧版 / 163B(11.9.623 ag2 pkg=7) */
+        (len == 24 || len >= 160)) {
+        register_on_cert(a, len);                    /* 24B 旧版 / 完整云证书（实测 22 帧 ~379B） */
         return;
     }
     if (len == 4 && d[0] == 0x13 && d[1] == 0 && d[2] == 0 && d[3] == 0) {
         /* bind result = 成功：提交 token/bind_key。★0x13 不是终点：
          * App 随后还发 92B did + 云证书，保持 CERT 态等回执 */
-        a->bound = a->ecdh_ok ? 1 : 0;
+        if (a->ecdh_ok) a->bound = 1;
         if (a->port.save) a->port.save(a->port.user, &a->id);
         alog(a, "*** STD REGISTER: bind result OK (bound=%d) ***", a->bound);
         a->state = MIOT_AUTH_ST_REG_CERT;
@@ -714,7 +715,10 @@ void miot_auth_on_0019(miot_auth_t *a, const uint8_t *d, size_t len)
     /* ---- 第 2 层：ag2 数据帧 [fno 1B][00][chunk<=18] ---- */
     if (len >= 2 && d[1] == 0x00 && d[0] >= 1 && d[0] <= 64 && a->ag_expect > 0) {
         size_t chunk = len - 2;
-        if (a->ag_len + chunk > sizeof(a->ag_buf)) { a->ag_len = 0; a->ag_got = 0; return; }
+        if (a->ag_len + chunk > sizeof(a->ag_buf)) {
+            a->ag_len = 0; a->ag_got = 0; a->ag_expect = 0;
+            return;
+        }
         memcpy(a->ag_buf + a->ag_len, d + 2, chunk);
         a->ag_len += chunk;
         a->ag_got++;
@@ -774,9 +778,13 @@ void miot_auth_on_0010(miot_auth_t *a, const uint8_t *d, size_t len)
         return;
     }
     if (len == 4 && d[0] == 0x13 && d[1] == 0 && d[2] == 0 && d[3] == 0) {
-        /* bind result 成功。★真机 App 把它发在 0x0010 上（不是 0x0019），
-         * 只认 0x0019 会让这一步被静默丢弃，bound 永远不置位 */
-        a->bound = a->ecdh_ok ? 1 : 0;
+        /* bind result 成功：仅在 REGISTER 流程内有效，绝不能在已绑定 LOGIN 会话里误清 bound */
+        if (a->state != MIOT_AUTH_ST_REG_ENCDATA && a->state != MIOT_AUTH_ST_REG_CERT) {
+            alog(a, "ignore 0x13 on 0x0010 outside register (state=%d bound=%d)",
+                 (int)a->state, a->bound);
+            return;
+        }
+        if (a->ecdh_ok) a->bound = 1;
         if (a->port.save) a->port.save(a->port.user, &a->id);
         alog(a, "*** STD REGISTER(0x0010): bind result OK (bound=%d) ***", a->bound);
         a->state = MIOT_AUTH_ST_REG_CERT;
@@ -860,6 +868,8 @@ void miot_auth_on_disconnect(miot_auth_t *a)
     a->chan_ready = 0;
     a->info_sent = 0;                  /* 新连接要重新交一次 device info */
     a->info_at_ms = 0;
+    a->reg_resend_tries = 0;
+    a->reg_resend_at_ms = 0;
     a->tx_n = 0;
     a->tx_i = 0;
     memset(a->session, 0, sizeof(a->session));

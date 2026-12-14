@@ -9,7 +9,7 @@
 - 设备已经运行 ESPHome 时，打开设备网页，通过 OTA Update 上传。
 - 设备仍在运行大金原厂固件时，按[大金原厂无线 OTA 指南](https://phicomm-io.github.io/guides/daikin-stock-ota.html)进入原厂 OTA 模式。v19.1 镜像已通过发送器的离线校验，原厂无线首刷待实机验证。
 
-升级后在米家 App 的「添加设备」搜索米家智能温湿度计 3 Pro。需要清除设备端米家绑定时，在设备网页使用 **Mi Home Re-pair** 按钮。
+升级后在米家 App 的「添加设备」搜索米家智能温湿度计 3 Pro。需要触发手机蓝牙直连时，短按设备背面 RESET 键或在设备网页点 **Mi Home BLE Wake** 开启 120 秒唤醒窗口（`0x5B`）；需要清除设备端米家绑定时，长按 RESET 键 7 秒或在设备网页使用 **Mi Home Re-pair** 按钮。
 
 ## PM2.5 采样间隔
 

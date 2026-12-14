@@ -396,6 +396,8 @@ static bool locate_hdc1080(void)
     };
     if (i2c_master_bus_add_device(s_bus, &dev_cfg, &s_hdc) != ESP_OK) {
         ESP_LOGE(TAG, "hdc1080 add fail");
+        i2c_del_master_bus(s_bus);
+        s_bus = NULL;
         return false;
     }
     return true;

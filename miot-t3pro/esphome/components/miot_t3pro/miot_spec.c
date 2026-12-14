@@ -212,15 +212,26 @@ static int parse_input(const uint8_t *p, size_t remain, uint8_t siid, miot_spec_
     v->type = vtype;
     switch (vtype) {
     case MIOT_TYPE_BOOL:
-    case MIOT_TYPE_U8:   v->val.u8  = val[0]; break;
-    case MIOT_TYPE_I8:   v->val.u8  = val[0]; break;
+    case MIOT_TYPE_U8:
+    case MIOT_TYPE_I8:
+        if (vlen < 1) return -1;
+        v->val.u8 = val[0];
+        break;
     case MIOT_TYPE_U16:
-    case MIOT_TYPE_I16:  v->val.u16 = get16(val); break;
+    case MIOT_TYPE_I16:
+        if (vlen < 2) return -1;
+        v->val.u16 = get16(val);
+        break;
     case MIOT_TYPE_U32:
     case MIOT_TYPE_I32:
     case MIOT_TYPE_U64:
-    case MIOT_TYPE_I64:  memcpy(&v->val.u32, val, vlen >= 4 ? 4 : vlen); break;
-    case MIOT_TYPE_FLOAT: memcpy(&v->val.f, val, 4); break;
+    case MIOT_TYPE_I64:
+        if (vlen > 0) memcpy(&v->val.u32, val, vlen >= 4 ? 4 : vlen);
+        break;
+    case MIOT_TYPE_FLOAT:
+        if (vlen < 4) return -1;
+        memcpy(&v->val.f, val, 4);
+        break;
     case MIOT_TYPE_STRING: {
         size_t n = vlen > MIOT_SPEC_MAX_STR ? MIOT_SPEC_MAX_STR : vlen;
         memcpy(v->val.str, val, n);
@@ -270,14 +281,27 @@ static int parse_object(const uint8_t *p, size_t remain, miot_spec_value_t *v)
 
     switch (vtype) {
     case MIOT_TYPE_BOOL:
-    case MIOT_TYPE_U8:   v->val.u8  = val[0]; break;
+    case MIOT_TYPE_U8:
+    case MIOT_TYPE_I8:
+        if (vlen < 1) return -1;
+        v->val.u8 = val[0];
+        break;
     case MIOT_TYPE_U16:
-    case MIOT_TYPE_I16:  v->val.u16 = get16(val); break;
+    case MIOT_TYPE_I16:
+        if (vlen < 2) return -1;
+        v->val.u16 = get16(val);
+        break;
     case MIOT_TYPE_U32:
-    case MIOT_TYPE_I32:  memcpy(&v->val.u32, val, 4); break;
+    case MIOT_TYPE_I32:
     case MIOT_TYPE_U64:
-    case MIOT_TYPE_I64:  memcpy(&v->val.u32, val, 4); break;   /* 只取低 32 位 */
-    case MIOT_TYPE_FLOAT: memcpy(&v->val.f, val, 4); break;
+    case MIOT_TYPE_I64:
+        if (vlen < 4) return -1;
+        memcpy(&v->val.u32, val, 4);   /* 64位类型只取低 32 位 */
+        break;
+    case MIOT_TYPE_FLOAT:
+        if (vlen < 4) return -1;
+        memcpy(&v->val.f, val, 4);
+        break;
     case MIOT_TYPE_STRING: {
         /* ★超长字符串不再让整包失败：App 会把整段配置/CSV 塞进 SET，
          * 一旦返回 -2，miot_device_dispatch_plain 就整帧丢弃，App 无限重发，

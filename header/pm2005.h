@@ -45,11 +45,17 @@ class pm2005 : public PollingComponent, public Sensor {
   
   void update() override {
     // This will be called every "update_interval" milliseconds.
-    
-  	Wire.requestFrom(0x28, 12);
-  	tmp = Wire.read();	
-  	tmp = Wire.read();	//	ESP_LOGD("custom", "P1 0x16                : %02X", tmp);
-  	tmp = Wire.read();	//	ESP_LOGD("custom", "P2 Frame length        : %02X", tmp);
+    if (Wire.requestFrom(0x28, 12) < 12) {
+      ESP_LOGW("custom", "PM2005 I2C read failed");
+      return;
+    }
+    tmp = Wire.read();
+    tmp = Wire.read();	//	ESP_LOGD("custom", "P1 0x16                : %02X", tmp);
+    if (tmp != 0x16) {
+      while (Wire.available()) Wire.read();
+      return;
+    }
+    tmp = Wire.read();	//	ESP_LOGD("custom", "P2 Frame length        : %02X", tmp);
   	tmp = Wire.read();	//	ESP_LOGD("custom", "P3 Sensor situation    : %02X", tmp);
   	
   	if(Sensor_Situation != tmp)

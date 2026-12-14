@@ -130,7 +130,7 @@ typedef struct miot_auth {
     int     conf_tries;
 
     /* 内部：0x0019 ag2 重组 */
-    uint8_t  ag_buf[208];              /* 163B 云证书必须装得下 */
+    uint8_t  ag_buf[512];              /* 云证书实测 22 帧 ~379B，208B 会溢出 */
     size_t   ag_len;
     uint8_t  ag_pkg, ag_expect, ag_got;
     int      chan_ready;
